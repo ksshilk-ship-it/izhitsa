@@ -234,7 +234,7 @@ function _invBuildManualCatalog(){
     var rawCatalog = (typeof getRefBook==='function') ? getRefBook(gt==='dr'?'iz_goods_dr':'iz_goods_derevo') : [];
     rawCatalog.forEach(function(it){
       var nm = (typeof it==='string') ? it : (it&&it.name);
-      add((it&&it.article)||'', nm, '', (it&&it.price)||0);
+      add((it&&it.article)||'', nm, (it&&it.species)||'', (it&&it.price)||0);
     });
   }catch(e){}
   // 2) Остаток ЭТОГО магазина — добавляет то, чего ещё нет в каталоге, либо доносит артикул для
@@ -467,8 +467,9 @@ function _invRenderFreeformTally(){
       // Правка тут — только для самой записи пересчёта (номер/название/порода/цена, как занесли), без
       // выхода в систему: в отличие от _invRenderRow (обычный, не свободный счёт) это НЕ вызывает
       // переоценку по кассе — тут ловим типичные ошибки расшифровки с фото, а не meняем каталог задним числом.
-      '<div id="invFfEdit_'+safeKey+'" style="display:none;background:#0f0f13;border-radius:8px;padding:8px;margin-top:6px">'+
+      '<div id="invFfEdit_'+safeKey+'" data-inv-edit-key="'+_invEsc(k)+'" oninput="if(event.target.tagName===\'INPUT\') invFfRefreshArticleChoices(this)" onchange="if(event.target.tagName===\'INPUT\') invFfRefreshArticleChoices(this)" style="display:none;background:#0f0f13;border-radius:8px;padding:8px;margin-top:6px">'+
         '<div class="fg" style="margin-bottom:6px"><label class="fl">№ артикула (можно пусто)</label><input class="fi" id="invFfEcNum_'+safeKey+'" value="'+_invEsc(it.num||'')+'" style="margin:0;padding:7px"></div>'+
+        '<select class="fi" aria-label="Артикул из справочника" data-inv-article-choices onchange="invFfPickArticle(this)" style="display:none;margin:0 0 6px;padding:7px"></select>'+
         '<div class="fg" style="margin-bottom:6px"><label class="fl">Название</label>'+_invSugField('<input class="fi" id="invFfEcName_'+safeKey+'" value="'+_invEsc(it.name)+'" autocomplete="off" style="margin:0;padding:7px"'+_invSugAttrs('_invNamesArr')+'>','invFfEcName_'+safeKey)+'</div>'+
         '<div class="fg" style="margin-bottom:6px"><label class="fl">Порода / характеристика</label>'+_invSugField('<input class="fi" id="invFfEcSpecies_'+safeKey+'" autocomplete="off" value="'+_invEsc(it.species)+'" style="margin:0;padding:7px"'+_invSugAttrs('_invSpeciesArr')+'>','invFfEcSpecies_'+safeKey)+'</div>'+
         '<div class="fg" style="margin-bottom:8px"><label class="fl">Цена ₽</label><input class="fi" type="text" inputmode="numeric" id="invFfEcPrice_'+safeKey+'" value="'+(it.price||0)+'" style="margin:0;padding:7px"></div>'+
@@ -491,9 +492,37 @@ function invFfAdjustQty(key, delta){
   _invRenderCountHeader();
   _invRenderFreeformTally();
 }
+function invFfRefreshArticleChoices(editor){
+  var key = editor.dataset.invEditKey;
+  var name = document.getElementById('invFfEcName_'+key).value;
+  var species = document.getElementById('invFfEcSpecies_'+key).value;
+  var price = Number(document.getElementById('invFfEcPrice_'+key).value);
+  var gt = _invSession.goodsType || 'derevo';
+  var normalizedSpecies = _woodSpeciesNormalize(species).toLowerCase();
+  var variants = _siGetGoodsVariants(name, gt).filter(function(v){
+    return gt==='dr' || _woodSpeciesNormalize(v.species).toLowerCase()===normalizedSpecies;
+  });
+  variants.sort(function(a,b){
+    return Number(Number(b.price)===price)-Number(Number(a.price)===price) || Number(a.price)-Number(b.price);
+  });
+  var select = editor.querySelector('[data-inv-article-choices]');
+  select.style.display = variants.length ? '' : 'none';
+  select.innerHTML = '<option value="">Выбрать артикул из справочника</option>'+
+    variants.map(function(v){
+      return '<option value="'+_invEsc(v.article)+'" data-price="'+_invEsc(v.price||0)+'">'+
+        _invEsc(v.article)+' · '+_iaMoney(v.price||0)+'</option>';
+    }).join('');
+}
+function invFfPickArticle(select){
+  if(!select.value) return;
+  var key = select.closest('[data-inv-edit-key]').dataset.invEditKey;
+  document.getElementById('invFfEcNum_'+key).value = select.value;
+  document.getElementById('invFfEcPrice_'+key).value = select.selectedOptions[0].dataset.price;
+}
 function invFfToggleEdit(key){
   var el = document.getElementById('invFfEdit_'+key); if(!el) return;
   el.style.display = el.style.display==='none' ? 'block' : 'none';
+  if(el.style.display==='block') invFfRefreshArticleChoices(el);
 }
 function invFfSaveEdit(key){
   var it = _invCounts[key]; if(!it) return;
