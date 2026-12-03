@@ -5926,12 +5926,104 @@ function _fetchMissingInvoicesById(cb){
     });
   }catch(e){ cb(); }
 }
+// Снимок привязан к смене. При отсутствии свежих данных не подставляем локальный остаток.
+async function _stockCaptureOpening(opening){
+  var timer;
+  try{
+    if(!db || !opening.shiftId) return;
+    var shop = opening.shopName;
+    var pending = JSON.parse(localStorage.getItem('iz_pending_stock')||'{}');
+    if(Object.keys(pending[shop]||{}).length) return;
+    var stock = await Promise.race([
+      db.collection('iz_settings').doc('stock_'+shop.replace(/\s+/g,'_')).get({source:'server'}),
+      new Promise(function(resolve){ timer = setTimeout(resolve,4000); })
+    ]);
+    if(!stock || !stock.exists) return;
+    var rows = Object.entries(stock.data().items||{}).filter(function(pair){ return pair[1] && pair[1].qty>0; }).map(function(pair){
+      var it = pair[1];
+      return {num:_invRealArtOf(it,pair[0]),name:it.name||'',species:it.species||'',price:it.price||0,
+        goodsType:it.goodsType||'derevo',qty:it.qty};
+    });
+    db.collection('iz_stock_openings').doc(opening.shiftId).set({shopName:shop,openedAt:opening.openedAt,
+      rowsJson:JSON.stringify(rows)}).catch(function(err){ console.warn('Снимок склада на утро:',err); });
+  }catch(err){
+    console.warn('Снимок склада на утро:',err);
+  }finally{ clearTimeout(timer); }
+}
+function openStockHistory(){
+  var select = document.getElementById('stockHistoryShop');
+  select.innerHTML = getShopNames().map(function(shop){ return '<option value="'+_iaEsc(shop)+'">'+_iaEsc(shop)+'</option>'; }).join('');
+  var selected = gv('stockFilterShop') || session.shopName;
+  if(Array.from(select.options).some(function(o){ return o.value===selected; })) select.value = selected;
+  var date = document.getElementById('stockHistoryDate');
+  date.max = _workingNowISO().slice(0,10);
+  if(!date.value) date.value = date.max;
+  document.getElementById('stockHistoryResult').textContent = '';
+  openMo('stockHistoryMo');
+}
+async function loadStockHistory(button){
+  var shop = gv('stockHistoryShop'), date = gv('stockHistoryDate');
+  var output = document.getElementById('stockHistoryResult');
+  if(!shop || !date){ output.textContent = 'Выберите магазин и дату.'; return; }
+  button.disabled = true;
+  output.textContent = 'Загружаю остаток…';
+  try{
+    var snap = await db.collection('iz_shifts').where('date','==',date).get({source:'server'});
+    var shifts = snap.docs.filter(function(d){
+      var sh = d.data(); return sh.shopName===shop && !sh._deleted && !sh.isRestoreShift;
+    }).sort(function(a,b){ return String(a.data().openedAt||'').localeCompare(String(b.data().openedAt||'')); });
+    if(!shifts.length){ output.textContent = 'На эту дату нет смены выбранного магазина.'; return; }
+    var first = shifts[0];
+    var protocol = await db.collection('iz_inventory_protocols').doc(first.id).get({source:'server'});
+    var rows, source, categories;
+    if(protocol.exists && protocol.data().date===date && protocol.data().shopName===shop){
+      var lists = await Promise.all(protocol.data().parts.map(function(id){
+        return db.collection('iz_inventory_protocols').doc(id).get({source:'server'});
+      }));
+      rows = lists.flatMap(function(d){ return JSON.parse(d.data().countsJson); }).map(function(it){
+        return Object.assign({},it,{num:_invRealArtOf(it,''),qty:it.countedQty||0});
+      });
+      categories = Object.keys(protocol.data().totals||{});
+      source = 'По протоколу инвентаризации';
+    }else{
+      var opening = await db.collection('iz_stock_openings').doc(first.id).get({source:'server'});
+      if(!opening.exists){
+        output.textContent = 'Поштучный остаток на утро не сохранён. В смене есть суммы: дерево '+fmt(first.data().goodsMorning||0)+
+          ', ДР '+fmt(first.data().goodsDrMorning||0)+'.';
+        return;
+      }
+      rows = JSON.parse(opening.data().rowsJson);
+      source = 'Снимок при открытии первой смены';
+    }
+    _renderStockHistory(output,rows,shop+' · '+_iaDateRu(date)+' · '+source,categories);
+  }catch(err){ output.textContent = 'Не удалось загрузить остаток: '+err.message; }
+  finally{ button.disabled = false; }
+}
+function _renderStockHistory(output,rows,source,categories){
+  var active = rows.filter(function(it){ return it.qty>0; });
+  var totals = ['derevo','dr'].map(function(gt){
+    var label = gt==='dr'?'ДР':'Дерево';
+    if(categories && !categories.includes(gt)) return label+': нет данных';
+    var items = active.filter(function(it){ return (it.goodsType||'derevo')===gt; });
+    return label+': '+items.reduce(function(n,it){ return n+it.qty; },0)+' шт. · '+
+      fmt(items.reduce(function(n,it){ return n+it.qty*(it.price||0); },0));
+  });
+  active.sort(function(a,b){ return String(a.name||'').localeCompare(String(b.name||''),'ru'); });
+  output.innerHTML = '<div style="font-size:12px;color:#60c8f0;margin-bottom:6px">'+_iaEsc(source)+'</div>'+
+    '<div style="font-size:12px;margin-bottom:8px">'+totals.join('<br>')+'</div>'+
+    (active.length ? active.map(function(it){
+      return '<div style="border-top:1px solid #2e2e3e;padding:7px 0;font-size:12px"><b>'+
+        (it.num?'№'+_iaEsc(it.num)+' · ':'')+_iaEsc(it.name||'—')+'</b>'+
+        (it.species?' · '+_iaEsc(it.species):'')+'<br>'+it.qty+' шт. × '+fmt(it.price||0)+'</div>';
+    }).join('') : '<p>На утро склад пуст.</p>');
+}
 function initStockPage(){
   try{ rebuildStock(false); }catch(e){}
   _fetchMissingInvoicesById(function(){
     try{ rebuildStock(false); if(_stockMode==='byinvoice') renderStockByInvoice(); else if(_stockMode==='avail') renderStockPage(); }catch(e){}
   });
   var isAdmin=session&&session.role==='shopadmin';
+  var historyBtn=document.getElementById('stockHistoryBtn'); if(historyBtn) historyBtn.style.display=isAdmin?'block':'none';
   var _trBtn=document.getElementById('stockTransferBtn'); if(_trBtn) _trBtn.style.display=isAdmin?'block':'none';
   var _scBtn=document.getElementById('stockCloseShopBtn'); if(_scBtn) _scBtn.style.display=isAdmin?'block':'none';
   var shopRow=document.getElementById('stockShopRow');

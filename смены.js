@@ -913,7 +913,8 @@ function checkMorningValid(){
   if(allOk){ btn.disabled=false; btn.style.opacity='1'; }
   else { btn.disabled=true; btn.style.opacity='.4'; }
 }
-function confirmMorning(){
+async function confirmMorning(){
+  if(!pendingSession) return;
   _backupCheckPassed = false;
   _zpTravelWarnAcknowledged = false;
   function filledNonNeg(id){
@@ -993,8 +994,14 @@ function confirmMorning(){
     cashEffect:0,cardEffect:0,staffEffect:0,goodsEffect:0,hasCashDiff:hasCashDiff,cashDiffParts:diffParts}];
   pendingSession=null; saveS(); saveJ();
   if(!restoreMode){
+    var openingSession = session;
     logShiftOpen(session.shopName, cashM);
     syncLiveShift();
+    var openingBtn = document.getElementById('morningConfirmBtn');
+    if(openingBtn) openingBtn.disabled = true;
+    try{ await _stockCaptureOpening(openingSession); }
+    finally{ if(openingBtn) openingBtn.disabled = false; }
+    if(!session || session.shiftId!==openingSession.shiftId) return;
   }
   closeMo('morningMo'); startApp();
   if(restoreMode) syncRestoreUIChrome();
