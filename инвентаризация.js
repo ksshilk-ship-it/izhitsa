@@ -1087,12 +1087,18 @@ function invAdmOpen(key){
   _invAdmCur = {key:key, shopName:g.shopName, date:g.date, closure:g.closure, sessions:g.sessions, counts:{}, shifts:[], atTime:'', filter:''};
   var body = document.getElementById('invAdmBody'); if(body) body.innerHTML = '<div style="padding:20px;text-align:center;color:#8888aa;font-size:12px">⏳ Загружаю данные...</div>';
   openMo('invAdmMo');
+  var cur = _invAdmCur;
   Promise.all(g.sessions.map(function(sx){
+    if(Array.isArray(sx.closureRows)){
+      cur.counts[sx.id] = Object.fromEntries(sx.closureRows.map(function(row){return [row.itemKey,row];}));
+      return;
+    }
     return db.collection('iz_inventory_counts').where('sessionId','==',sx.id).get({source:'server'}).then(function(snap){
-      var m = {}; snap.forEach(function(d){ var c=d.data(); m[c.itemKey||d.id] = c; }); _invAdmCur.counts[sx.id] = m;
+      var m = {}; snap.forEach(function(d){ var c=d.data(); m[c.itemKey||d.id] = c; }); cur.counts[sx.id] = m;
     });
-  })).then(function(){ return _invAdmLoadShifts(); }).then(function(){ _invAdmRender(); })
-  .catch(function(err){ if(body) body.innerHTML = '<div class="empty">❌ '+_iaEsc(err&&err.message||err)+'</div>'; });
+  })).then(function(){ if(_invAdmCur===cur && !cur.closure) return _invAdmLoadShifts(); })
+  .then(function(){ if(_invAdmCur===cur) _invAdmRender(); })
+  .catch(function(err){ if(body && _invAdmCur===cur) body.innerHTML = '<div class="empty">❌ '+_iaEsc(err&&err.message||err)+'</div>'; });
 }
 function _invAdmLoadShifts(){
   var cur = _invAdmCur;
@@ -1558,11 +1564,38 @@ function _invAdmRenderItems(){
       return head+body;
     }).join('');
 }
+async function _invAdmEditClosureRow(cur,sid,key,field,value){
+  var ref = db.collection('iz_inventory_sessions').doc(sid);
+  try{
+    var updated = await db.runTransaction(async function(transaction){
+      var doc = await transaction.get(ref);
+      var stored = doc.exists && doc.data();
+      if(!stored || !Array.isArray(stored.closureRows)) throw new Error('Инвентаризация изменилась.');
+      var rows = stored.closureRows.slice();
+      var index = rows.findIndex(function(row){return row.itemKey===key;});
+      if(index<0) throw new Error('Позиция уже удалена.');
+      if(field){
+        var row = Object.assign({},rows[index],{[field]:value,editedByAdmin:session.name||session.sellerName||'Администратор'});
+        row.soldQty = Math.min(row.soldQty||0,row.countedQty||0);
+        rows[index] = row;
+      }else rows.splice(index,1);
+      transaction.update(ref,{closureRows:rows});
+      return rows;
+    });
+    cur.counts[sid] = Object.fromEntries(updated.map(function(row){return [row.itemKey,row];}));
+  }catch(err){ showToast('Не удалось сохранить позицию. '+err.message); }
+  if(_invAdmCur===cur) _invAdmRender();
+}
+
 function invAdmEditRow(id, field, val){
   var parts = id.split('|'), sid = parts[0], key = parts.slice(1).join('|');
   var rec = (_invAdmCur.counts[sid]||{})[key]; if(!rec) return;
   var v = parseFloat(String(val).replace(/\s/g,'').replace(',','.'));
   if(isNaN(v) || v<0){ showToast('Введите число'); _invAdmRenderItems(); return; }
+  if(_invAdmCur.sessions.some(function(item){return item.id===sid && Array.isArray(item.closureRows);})){
+    _invAdmEditClosureRow(_invAdmCur,sid,key,field,v);
+    return;
+  }
   rec[field] = v;
   if((rec.soldQty||0) > (rec.countedQty||0)) rec.soldQty = rec.countedQty;
   rec.editedByAdmin = (session&&(session.name||session.sellerName))||'admin';
@@ -1573,6 +1606,10 @@ function invAdmDelRow(id){
   var parts = id.split('|'), sid = parts[0], key = parts.slice(1).join('|');
   var rec = (_invAdmCur.counts[sid]||{})[key]; if(!rec) return;
   if(!confirm('Убрать позицию «'+(rec.name||key)+'» из инвентаризации?')) return;
+  if(_invAdmCur.sessions.some(function(item){return item.id===sid && Array.isArray(item.closureRows);})){
+    _invAdmEditClosureRow(_invAdmCur,sid,key);
+    return;
+  }
   delete _invAdmCur.counts[sid][key];
   try{ _invCountRef(sid, key).delete(); }catch(e){}
   _invAdmRender();
@@ -2313,6 +2350,19 @@ async function _invClosureLoadDay(shop,date){
   });
 }
 
+function _invClosureSelectionKey(source){ return 'iz_inv_closure_selection_'+source.date+'_'+source.shop; }
+
+function _invClosureEntryKey(row){ return row.shiftId+'|'+row.entry.id; }
+
+function invAdmRememberClosureSelection(){
+  var source = _invClosureSource;
+  if(!source) return;
+  var selected = Array.from(document.querySelectorAll('#invClosureChoices input:checked')).map(function(input){
+    return _invClosureEntryKey(source.entries[Number(input.value)]);
+  });
+  try{ localStorage.setItem(_invClosureSelectionKey(source),JSON.stringify(selected)); }catch(err){ console.warn(err); }
+}
+
 async function invAdmFindClosureWriteoffs(button){
   if(!session || session.role!=='shopadmin') return;
   var shop = gv('invClosureShop'), date = gv('invClosureDate');
@@ -2329,6 +2379,8 @@ async function invAdmFindClosureWriteoffs(button){
     status.textContent = entries.length?'Отметьте только списания, которыми оформили фактически вывезенный товар.':
       'Поштучных списаний в закрытых сменах за эту дату нет.';
     if(!entries.length) return;
+    var saved = [];
+    try{ saved = JSON.parse(localStorage.getItem(_invClosureSelectionKey(_invClosureSource))||'[]'); }catch(err){ console.warn(err); }
     choices.innerHTML = entries.map(function(row,index){
       var entry = row.entry;
       var qty = entry.items.reduce(function(total,item){ return total+Number(item.qty); },0);
@@ -2337,7 +2389,8 @@ async function invAdmFindClosureWriteoffs(button){
       var sample = entry.items.slice(0,4).map(function(item){
         return [_missingArticleNumber(item),item.name,item.reason].filter(Boolean).join(' ');
       }).join(', ');
-      return '<label class="card" style="display:block"><input type="checkbox" value="'+index+'"> '+_iaEsc(desc)+
+      return '<label class="card" style="display:block"><input type="checkbox" value="'+index+'" onchange="invAdmRememberClosureSelection()"'+
+        (saved.includes(_invClosureEntryKey(row))?' checked':'')+'> '+_iaEsc(desc)+
         '<div>'+_iaEsc(sample+(entry.items.length>4?'…':''))+'</div></label>';
     }).join('')+'<button type="button" class="btn" onclick="invAdmSaveClosureInventory(this)">Создать отдельную инвентаризацию</button>';
   }catch(err){ status.textContent = 'Не удалось прочитать списания. '+err.message; }
@@ -2352,6 +2405,24 @@ function _invClosureCountRows(selected){
         goodsType:item.goodsType||row.entry.goodsType||'derevo'};
     });
   });
+}
+
+function _invClosurePackedSessions(rows,sourceEntries,sessions,shop,date,who,now){
+  var docs = [];
+  ['derevo','dr'].forEach(function(gt){
+    var items = rows.filter(function(row){return row.goodsType===gt;});
+    for(var offset=0;offset<items.length;offset+=100){
+      var ref = sessions.doc();
+      var packed = items.slice(offset,offset+100).map(function(item,index){
+        var seq = offset+index;
+        return Object.assign({},item,{sessionId:ref.id,itemKey:'closure_'+seq,countedBy:who,
+          countedAt:now,seq:seq,soldQty:0,isNew:false,imported:true});
+      });
+      docs.push({ref:ref,data:{id:ref.id,shopName:shop,inventoryDate:date,goodsType:gt,mode:'closure',status:'completed',
+        startedAt:now,completedAt:now,startedBy:who,importedBy:who,snapshot:{},sourceEntries:sourceEntries,closureRows:packed}});
+    }
+  });
+  return docs;
 }
 
 async function invAdmSaveClosureInventory(button){
@@ -2397,25 +2468,7 @@ async function invAdmSaveClosureInventory(button){
     var now = new Date().toISOString();
     var who = session.name||session.sellerName||'Администратор';
     var sourceEntries = fresh.map(function(row){return {shiftId:row.shiftId,entryId:row.entry.id};});
-    var docs = [];
-    for(var gt of ['derevo','dr']){
-      var items = rows.filter(function(row){return row.goodsType===gt;});
-      if(!items.length) continue;
-      var ref = sessions.doc();
-      var meta = {id:ref.id,shopName:shop,inventoryDate:date,goodsType:gt,mode:'closure',status:'completed',
-        startedAt:now,completedAt:now,startedBy:who,importedBy:who,snapshot:{},sourceEntries:sourceEntries};
-      docs.push({ref:ref,data:meta});
-      for(var offset=0;offset<items.length;offset+=400){
-        var batch = db.batch();
-        items.slice(offset,offset+400).forEach(function(item,index){
-          var seq = offset+index;
-          var key = 'closure_'+seq;
-          batch.set(_invCountRef(ref.id,key),Object.assign({},item,{sessionId:ref.id,itemKey:key,countedBy:who,
-            countedAt:now,seq:seq,soldQty:0,isNew:false,imported:true}));
-        });
-        await batch.commit();
-      }
-    }
+    var docs = _invClosurePackedSessions(rows,sourceEntries,sessions,shop,date,who,now);
     await db.runTransaction(async function(transaction){
       if((await transaction.get(marker)).exists) throw new Error('Инвентаризация за эту дату уже создана.');
       docs.forEach(function(doc){transaction.set(doc.ref,doc.data);});
@@ -2426,7 +2479,11 @@ async function invAdmSaveClosureInventory(button){
     try{ logAction('INVENTORY_FROM_CLOSURE',{shop:shop,date:date,sourceEntries:sourceEntries}); }catch(err){ console.warn(err); }
     await renderInvAdmin();
     invAdmOpen(_invAdmGroupKey(shop,date,true));
-  }catch(err){ status.textContent = 'Не удалось создать инвентаризацию. '+err.message; }
+  }catch(err){
+    status.textContent = /quota|resource.exhausted|429/i.test(String(err.code)+' '+err.message)
+      ? 'Лимит Firestore исчерпан. Выбор списаний сохранён на этом устройстве. Повторите сохранение, когда лимит восстановится.'
+      : 'Не удалось создать инвентаризацию. '+err.message;
+  }
   finally{
     button.disabled = false;
     document.querySelector('#invClosureImport button').disabled = false;
