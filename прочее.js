@@ -747,12 +747,11 @@ function initDiffAuditShops(){
   select.innerHTML = getShopNames().map(function(shop){ return '<option value="'+_iaEsc(shop)+'">'+_iaEsc(shop)+'</option>'; }).join('')+
     '<option value="">Все магазины</option>';
 }
-function _diffAuditCollect(documents,from,to){
+function _diffAuditCollect(shifts,shop,from,to){
   var out = [];
-  documents.forEach(function(doc){
-    var sh = _fsVal({mapValue:{fields:doc.fields}});
-    if(sh._deleted || (from && sh.date<from) || (to && sh.date>to)) return;
-    var shiftId = doc.name.split('/').pop();
+  shifts.forEach(function(sh){
+    var shiftId = sh.id||sh._id;
+    if(!shiftId || sh._deleted || (shop && sh.shopName!==shop) || (from && sh.date<from) || (to && sh.date>to)) return;
     (sh.journal||[]).forEach(function(e,entryIndex){
       if(e.type!=='sale' && e.type!=='writeoff') return;
       var base = {shiftId:shiftId,shop:sh.shopName,date:sh.date,closed:sh.status!=='open'&&!!sh.closedAt,
@@ -781,9 +780,10 @@ async function loadDiffAudit(button){
     function add(field,op,value){
       if(value) filters.push({fieldFilter:{field:{fieldPath:field},op:op,value:{stringValue:value}}});
     }
-    add('shopName','EQUAL',shop);
-    // В запросе по магазину даты фильтруем локально, чтобы не требовать составного индекса.
-    if(!shop){ add('date','GREATER_THAN_OR_EQUAL',from); add('date','LESS_THAN_OR_EQUAL',to); }
+    // Диапазон дат ограничивает чтение на сервере. Фильтр магазина применяется после запроса
+    // по одному полю, чтобы не зависеть от наличия составного индекса Firestore.
+    if(from || to){ add('date','GREATER_THAN_OR_EQUAL',from); add('date','LESS_THAN_OR_EQUAL',to); }
+    else add('shopName','EQUAL',shop);
     var docs;
     if(!filters.length){
       docs = await _fsRestList('iz_shifts');
@@ -795,14 +795,24 @@ async function loadDiffAudit(button){
       });
       docs = response.filter(function(x){ return x.document; }).map(function(x){ return x.document; });
     }
-    _diffAuditRows = _diffAuditCollect(docs,from,to);
+    var shifts = docs.map(function(doc){
+      return Object.assign(_fsVal({mapValue:{fields:doc.fields}}),{id:doc.name.split('/').pop()});
+    });
+    _diffAuditRows = _diffAuditCollect(shifts,shop,from,to);
     _renderDiffAudit();
-  }catch(err){ status.textContent = 'Не удалось прочитать смены: '+err.message; }
+  }catch(err){
+    var message = /429|RESOURCE_EXHAUSTED/i.test(err.message) ?
+      'Лимит чтения Firestore исчерпан.' : 'Сервер не отдал смены: '+err.message+'.';
+    _diffAuditRows = _diffAuditCollect(getShifts(),shop,from,to);
+    _renderDiffAudit(message);
+  }
   finally{ button.disabled = false; }
 }
-function _renderDiffAudit(){
+function _renderDiffAudit(cacheMessage){
   var pending = _diffAuditRows.filter(function(row){ return !row.reviewed; }).length;
-  document.getElementById('diffAuditStatus').textContent = pending ? 'На проверку: '+pending : 'Красных отметок для проверки нет';
+  document.getElementById('diffAuditStatus').textContent = cacheMessage ?
+    cacheMessage+' Показаны только сохранённые на устройстве смены. Найдено отметок: '+pending+'. Для подтверждения повторите поиск, когда сервер будет доступен.' :
+    (pending ? 'На проверку: '+pending : 'Красных отметок для проверки нет');
   document.getElementById('diffAuditResults').innerHTML = _diffAuditRows.map(function(row,i){
     var x = row.value, label = row.kind==='sale'?'Продажа':'Списание';
     var title = [x.num||x.article||x.artNum, x.name||x.label, x.species].filter(Boolean).join(' · ');
@@ -813,7 +823,7 @@ function _renderDiffAudit(){
       _iaEsc(x.price!=null?fmt(x.price)+' × '+(x.qty||1):fmt(x.amount||0))+'</div>'+
       '<p style="margin:5px 0;color:#f0a060">'+_iaEsc(x.diffNote||'Запись отмечена как расхождение')+'</p>'+
       '<button type="button" class="btn sec" onclick="openShiftView(this.dataset.shift)" data-shift="'+_iaEsc(row.shiftId)+'">Открыть смену</button>'+
-      (row.reviewed?'<p style="color:#60f090">✓ Проверено</p>':row.closed?
+      (cacheMessage?'':row.reviewed?'<p style="color:#60f090">✓ Проверено</p>':row.closed?
         '<button type="button" class="btn" onclick="approveDiffAudit('+i+',this)">Подтвердить и снять отметку</button>':
         '<p style="color:#8888aa">Подтверждение после закрытия смены</p>')+
       '<p data-diff-status role="status"></p></div>';
