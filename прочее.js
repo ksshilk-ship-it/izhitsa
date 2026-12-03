@@ -740,6 +740,138 @@ function _fsVal(v){
   return null;
 }
 function _fsNum(v){ return v ? (parseFloat(v.integerValue!=null?v.integerValue:v.doubleValue)||0) : 0; }
+var _diffAuditRows = [];
+function initDiffAuditShops(){
+  var select = document.getElementById('diffAuditShop');
+  if(!select || select.options.length) return;
+  select.innerHTML = getShopNames().map(function(shop){ return '<option value="'+_iaEsc(shop)+'">'+_iaEsc(shop)+'</option>'; }).join('')+
+    '<option value="">Все магазины</option>';
+}
+function _diffAuditCollect(documents,from,to){
+  var out = [];
+  documents.forEach(function(doc){
+    var sh = _fsVal({mapValue:{fields:doc.fields}});
+    if(sh._deleted || (from && sh.date<from) || (to && sh.date>to)) return;
+    var shiftId = doc.name.split('/').pop();
+    (sh.journal||[]).forEach(function(e,entryIndex){
+      if(e.type!=='sale' && e.type!=='writeoff') return;
+      var base = {shiftId:shiftId,shop:sh.shopName,date:sh.date,closed:sh.status!=='open'&&!!sh.closedAt,
+        entryIndex:entryIndex,entryId:e.id,kind:e.type,time:e.ts};
+      var items = (e.items||[]).flatMap(function(item,index){
+        return item.hasDiff?[Object.assign({},base,{itemIndex:index,itemId:item.id,value:item})]:[];
+      });
+      if(items.length) out.push.apply(out,items);
+      else if(e.hasDiff) out.push(Object.assign({},base,{itemIndex:-1,value:e}));
+    });
+  });
+  return out.sort(function(a,b){ return String(b.date||'').localeCompare(String(a.date||'')); });
+}
+async function loadDiffAudit(button){
+  if(!session || session.role!=='shopadmin') return;
+  initDiffAuditShops();
+  var shop = gv('diffAuditShop'), from = gv('diffAuditFrom'), to = gv('diffAuditTo');
+  var status = document.getElementById('diffAuditStatus');
+  if(from && to && from>to){ status.textContent = 'Проверьте даты'; return; }
+  button.disabled = true;
+  _diffAuditRows = [];
+  document.getElementById('diffAuditResults').textContent = '';
+  status.textContent = 'Ищу отметки в сменах…';
+  try{
+    var filters = [];
+    function add(field,op,value){
+      if(value) filters.push({fieldFilter:{field:{fieldPath:field},op:op,value:{stringValue:value}}});
+    }
+    add('shopName','EQUAL',shop);
+    // В запросе по магазину даты фильтруем локально, чтобы не требовать составного индекса.
+    if(!shop){ add('date','GREATER_THAN_OR_EQUAL',from); add('date','LESS_THAN_OR_EQUAL',to); }
+    var docs;
+    if(!filters.length){
+      docs = await _fsRestList('iz_shifts');
+    }else{
+      var q = {from:[{collectionId:'iz_shifts'}],where:filters.length===1 ? filters[0] :
+        {compositeFilter:{op:'AND',filters:filters}}};
+      var response = await _fsRestFetch(_FS_REST+':runQuery?key='+encodeURIComponent(_fsRestKey()), {
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({structuredQuery:q})
+      });
+      docs = response.filter(function(x){ return x.document; }).map(function(x){ return x.document; });
+    }
+    _diffAuditRows = _diffAuditCollect(docs,from,to);
+    _renderDiffAudit();
+  }catch(err){ status.textContent = 'Не удалось прочитать смены: '+err.message; }
+  finally{ button.disabled = false; }
+}
+function _renderDiffAudit(){
+  var pending = _diffAuditRows.filter(function(row){ return !row.reviewed; }).length;
+  document.getElementById('diffAuditStatus').textContent = pending ? 'На проверку: '+pending : 'Красных отметок для проверки нет';
+  document.getElementById('diffAuditResults').innerHTML = _diffAuditRows.map(function(row,i){
+    var x = row.value, label = row.kind==='sale'?'Продажа':'Списание';
+    var title = [x.num||x.article||x.artNum, x.name||x.label, x.species].filter(Boolean).join(' · ');
+    var time = row.time ? new Date(row.time).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}) : '';
+    return '<div class="card" style="border-color:'+(row.reviewed?'#60f090':'#f06060')+'">'+
+      '<div style="font-size:11px;color:#8888aa">'+_iaEsc([row.shop,row.date,time,label].filter(Boolean).join(' · '))+'</div>'+
+      '<b>'+_iaEsc(title||label)+'</b><div style="font-size:11px;color:#8888aa">'+
+      _iaEsc(x.price!=null?fmt(x.price)+' × '+(x.qty||1):fmt(x.amount||0))+'</div>'+
+      '<p style="margin:5px 0;color:#f0a060">'+_iaEsc(x.diffNote||'Запись отмечена как расхождение')+'</p>'+
+      '<button type="button" class="btn sec" onclick="openShiftView(this.dataset.shift)" data-shift="'+_iaEsc(row.shiftId)+'">Открыть смену</button>'+
+      (row.reviewed?'<p style="color:#60f090">✓ Проверено</p>':row.closed?
+        '<button type="button" class="btn" onclick="approveDiffAudit('+i+',this)">Подтвердить и снять отметку</button>':
+        '<p style="color:#8888aa">Подтверждение после закрытия смены</p>')+
+      '<p data-diff-status role="status"></p></div>';
+  }).join('');
+}
+function _diffAuditUpdate(doc,row,who,at){
+  var sh = _fsVal({mapValue:{fields:doc.fields}});
+  if(sh._deleted || sh.status==='open' || !sh.closedAt) throw new Error('Смена не закрыта или удалена');
+  var entries = doc.fields.journal.arrayValue.values;
+  var current = sh.journal||[];
+  var ei = row.entryId ? current.findIndex(function(e){return e.id===row.entryId;}) : row.entryIndex;
+  var entry = current[ei];
+  if(!entry || entry.type!==row.kind) throw new Error('Запись изменилась. Обновите результаты.');
+  var eFields = entries[ei].mapValue.fields;
+  var target = eFields;
+  var value = entry;
+  if(row.itemIndex>=0){
+    var items = entry.items||[];
+    var ii = row.itemId ? items.findIndex(function(it){return it.id===row.itemId;}) : row.itemIndex;
+    value = items[ii];
+    if(!value) throw new Error('Позиция изменилась. Обновите результаты.');
+    target = eFields.items.arrayValue.values[ii].mapValue.fields;
+  }
+  if(!value.hasDiff || !_invOpeningEqual(value,row.value)) throw new Error('Данные изменились. Обновите результаты.');
+  target.diffReviewed = {mapValue:{fields:{
+    at:{stringValue:at},by:{stringValue:who},note:{stringValue:value.diffNote||''}
+  }}};
+  target.hasDiff = {booleanValue:false};
+  delete target.diffNote;
+  if(row.itemIndex>=0){
+    value.hasDiff = false;
+    eFields.hasDiff = {booleanValue:entry.items.some(function(it){return !!it.hasDiff;})};
+  }
+  eFields.editedAt = {stringValue:at};
+  return {journal:doc.fields.journal,editedAt:{stringValue:at}};
+}
+async function approveDiffAudit(index,button){
+  var row = _diffAuditRows[index];
+  if(!row || row.reviewed || !row.closed || !session || session.role!=='shopadmin') return;
+  var status = button.parentElement.querySelector('[data-diff-status]');
+  var secret = '?key='+encodeURIComponent(_fsRestKey());
+  button.disabled = true;
+  status.textContent = 'Сохраняю подтверждение…';
+  try{
+    var doc = await _fsRestFetch(_FS_REST+'/iz_shifts/'+encodeURIComponent(row.shiftId)+secret);
+    var at = new Date().toISOString();
+    var changed = _diffAuditUpdate(doc,row,session.name||session.sellerName||'Администратор',at);
+    await _fsRestFetch(_FS_REST+':commit'+secret,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({writes:[{update:{name:doc.name,fields:changed},
+        updateMask:{fieldPaths:Object.keys(changed)},currentDocument:{updateTime:doc.updateTime}}]})});
+    row.reviewed = true;
+    var fresh = _fsVal({mapValue:{fields:Object.assign({},doc.fields,changed)}});
+    fresh.id = row.shiftId;
+    try{ _applyServerShiftCopies([fresh],true); }catch(err){ console.warn(err); }
+    _renderDiffAudit();
+  }catch(err){ status.textContent = 'Не удалось подтвердить: '+err.message; }
+  finally{ button.disabled = false; }
+}
 function _artRenameEverywhere(map, onStage){
   var res = {shifts:0, invoices:0, counts:0, stock:0, ok:false, error:''};
   if(!Object.keys(map).length){ res.ok = true; return Promise.resolve(res); }
