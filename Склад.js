@@ -7720,19 +7720,25 @@ async function loadMissingArticles(button,applySelection){
       _stockHistoryReplayPeriod(shop,earlier[0],date,null,closureSnapshot && closureSnapshot.shifts),
       closureSnapshot?closureSnapshot.counted:_stockHistoryProtocolRows(current[0])
     ]);
-    var matches = _missingArticleMatches(data[0],data[1]);
-    _missingArticleReview = {shop:shop,protocolId:closure?'closure_'+date+'_'+encodeURIComponent(shop):current[0].id,matches:matches};
-    status.textContent = _iaDateRu(earlier[0].date)+(closure?' — до списания ':' — утро ')+_iaDateRu(date)+' · Вариантов: '+matches.length+
-      (data[0].unresolved.length?' · В расчёте есть движения для сверки: '+data[0].unresolved.length:'');
-    results.innerHTML = matches.map(function(row,index){
+    var label = _iaDateRu(earlier[0].date)+(closure?' — до списания ':' — утро ')+_iaDateRu(date);
+    _renderMissingArticleReview(shop,closure?'closure_'+date+'_'+encodeURIComponent(shop):current[0].id,
+      data[0],data[1],label,status,results);
+  }catch(err){ status.textContent = 'Не удалось сверить данные. '+err.message; }
+  finally{ button.disabled = false; }
+}
+
+function _renderMissingArticleReview(shop,protocolId,period,counted,label,status,results){
+  var matches = _missingArticleMatches(period,counted);
+  _missingArticleReview = {shop:shop,protocolId:protocolId,matches:matches,results:results};
+  status.textContent = label+' · Вариантов: '+matches.length+
+    (period.unresolved.length?' · В расчёте есть движения для сверки: '+period.unresolved.length:'');
+  results.innerHTML = matches.map(function(row,index){
       var m = row.move;
       var kind = m.kind==='sale'?'Продажа':'Списание';
       return '<div class="card"><strong>'+_iaEsc('№'+row.num+' · '+row.stock.name+' · '+(row.stock.species||'порода не указана')+' · '+fmt(row.stock.price))+'</strong>'+
         '<div>'+_iaEsc(kind+' · '+_iaDateRu(m.date)+' · '+(m.time||'')+' · '+m.item.name+' · '+(m.item.species||'порода не указана'))+'</div>'+
         '<button type="button" class="btn" onclick="approveMissingArticle('+index+',this)">Подтвердить артикул</button><div role="status"></div></div>';
     }).join('');
-  }catch(err){ status.textContent = 'Не удалось сверить данные. '+err.message; }
-  finally{ button.disabled = false; }
 }
 
 async function approveMissingArticle(index,button){
@@ -7775,8 +7781,8 @@ async function approveMissingArticle(index,button){
     if(_missingArticleReview===review){
       review.matches.forEach(function(other,i){
         if(other.num!==row.num && !(other.move.shiftId===move.shiftId && other.move.entryIndex===move.entryIndex && other.move.itemIndex===move.itemIndex)) return;
-        var control = document.querySelectorAll('#missingArticleResults button')[i];
-        control.disabled = true;
+        var control = review.results.querySelectorAll('button')[i];
+        if(control) control.disabled = true;
       });
     }
   }catch(err){ status.textContent = 'Не удалось сохранить. '+err.message; button.disabled = false; }

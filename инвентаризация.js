@@ -1049,15 +1049,16 @@ function _iaEsc(v){ return String(v==null?'':v).replace(/[&<>"']/g,function(c){ 
 function _iaMoney(n){ return Math.round(n||0).toLocaleString('ru-RU')+'₽'; }
 function _iaDateRu(d){ return String(d||'').split('-').reverse().join('.'); }
 function _iaSessDate(s){ return s.inventoryDate || (s.startedAt||'').slice(0,10); }
+function _invAdmGroupKey(shop,date,closure){ return shop+'|'+date+(closure?'|closure':''); }
 function renderInvAdmin(){
   var c = document.getElementById('invAdmList'); if(!c) return;
   c.innerHTML = '<div style="font-size:12px;color:#8888aa;padding:8px">⏳ Загружаю инвентаризации...</div>';
-  db.collection('iz_inventory_sessions').get({source:'server'}).then(function(snap){
+  return db.collection('iz_inventory_sessions').get({source:'server'}).then(function(snap){
     _invAdmSessions = snap.docs.map(function(d){ var x=d.data(); if(!x.id) x.id=d.id; return x; });
     _invAdmGroups = {};
     _invAdmSessions.forEach(function(x){
-      var k = (x.shopName||'')+'|'+_iaSessDate(x);
-      if(!_invAdmGroups[k]) _invAdmGroups[k] = {key:k, shopName:x.shopName, date:_iaSessDate(x), sessions:[]};
+      var k = _invAdmGroupKey(x.shopName||'',_iaSessDate(x),x.mode==='closure');
+      if(!_invAdmGroups[k]) _invAdmGroups[k] = {key:k, shopName:x.shopName, date:_iaSessDate(x), closure:x.mode==='closure', sessions:[]};
       _invAdmGroups[k].sessions.push(x);
     });
     var groups = Object.keys(_invAdmGroups).map(function(k){ return _invAdmGroups[k]; })
@@ -1075,7 +1076,7 @@ function renderInvAdmin(){
       return '<div class="card" style="cursor:pointer" onclick="invAdmOpen(\''+_iaEsc(g.key).replace(/'/g,"\\'")+'\')">'+
         '<div style="display:flex;justify-content:space-between;align-items:flex-start"><div>'+
           '<div style="font-family:Unbounded,sans-serif;font-size:13px;font-weight:700">'+_iaEsc(g.shopName)+'</div>'+
-          '<div style="font-size:11px;color:#8888aa;margin-top:2px">📅 '+_iaDateRu(g.date)+(who?' · 👤 '+_iaEsc(who):'')+'</div>'+
+          '<div style="font-size:11px;color:#8888aa;margin-top:2px">📅 '+_iaDateRu(g.date)+(g.closure?' · При закрытии':'')+(who?' · 👤 '+_iaEsc(who):'')+'</div>'+
           '<div style="margin-top:4px">'+types+'</div>'+
         '</div>'+(par?'<div style="font-size:10px;color:#f0c060;text-align:right">🏪 продажи<br>шли параллельно</div>':'')+'</div></div>';
     }).join('');
@@ -1083,7 +1084,7 @@ function renderInvAdmin(){
 }
 function invAdmOpen(key){
   var g = _invAdmGroups[key]; if(!g){ showToast('Инвентаризация не найдена'); return; }
-  _invAdmCur = {key:key, shopName:g.shopName, date:g.date, sessions:g.sessions, counts:{}, shifts:[], atTime:'', filter:''};
+  _invAdmCur = {key:key, shopName:g.shopName, date:g.date, closure:g.closure, sessions:g.sessions, counts:{}, shifts:[], atTime:'', filter:''};
   var body = document.getElementById('invAdmBody'); if(body) body.innerHTML = '<div style="padding:20px;text-align:center;color:#8888aa;font-size:12px">⏳ Загружаю данные...</div>';
   openMo('invAdmMo');
   Promise.all(g.sessions.map(function(sx){
@@ -1140,6 +1141,19 @@ function invAdmSetFilter(v){ _invAdmCur.filter = (v||'').trim().toLowerCase(); _
 function _invAdmRender(){
   var cur = _invAdmCur, body = document.getElementById('invAdmBody'); if(!body||!cur) return;
   var ttl = document.getElementById('invAdmTitle'); if(ttl) ttl.textContent = cur.shopName+' · инвентаризация '+_iaDateRu(cur.date);
+  if(cur.closure){
+    var totals = ['derevo','dr'].map(function(gt){
+      var t = _invAdmTotals(gt);
+      return '<div>'+ (gt==='dr'?'ДР товар':'Дерево')+' · '+t.pos+' поз. · '+t.qty+' шт. · '+_iaMoney(t.sum)+'</div>';
+    }).join('');
+    body.innerHTML = '<div class="card"><strong>Инвентаризация при закрытии</strong>'+totals+'</div>'+
+      '<button type="button" class="btn sec" onclick="invAdmCheckClosureArticles(this)">Найти пропущенные артикулы</button>'+
+      '<div id="invClosureAuditStatus" role="status" style="margin:8px 0"></div><div id="invClosureAuditResults"></div>'+
+      '<label class="fl">Поиск по списку<input class="fi" type="search" value="'+_iaEsc(cur.filter)+'" oninput="invAdmSetFilter(this.value)"></label>'+
+      '<div id="invAdmItems"></div>';
+    _invAdmRenderItems();
+    return;
+  }
   var tw = _invAdmTotals('derevo'), td = _invAdmTotals('dr');
   var sw = _invAdmSystem('derevo'), sd = _invAdmSystem('dr');
   var parallel = cur.sessions.some(function(x){ return x.parallelSales; });
@@ -2030,7 +2044,7 @@ function invImpRefreshTargets(){
   db.collection('iz_inventory_sessions').where('shopName','==',shop).get({source:'server'}).then(function(snap){
     if(reqId!==_invImpTargetsReqId) return; // магазин/дата/вид успели поменять — этот ответ устарел
     var matches = snap.docs.map(function(d){ var x=d.data(); if(!x.id) x.id=d.id; return x; })
-      .filter(function(x){ return _iaSessDate(x)===date && (x.goodsType||'derevo')===gt; });
+      .filter(function(x){ return x.mode!=='closure' && _iaSessDate(x)===date && (x.goodsType||'derevo')===gt; });
     if(!matches.length){
       sel.innerHTML = '<option value="">➕ Новая инвентаризация</option>';
       if(hint) hint.textContent = 'Для этого магазина/даты/вида товара пока ничего нет — создастся новая.';
@@ -2281,4 +2295,176 @@ function invImpSave(){
   showToast('⏳ Сохраняю...');
   Promise.all(w2.ops).then(function(){ finish(w2.count, _iaDateRu(date), sid); })
   .catch(function(err){ showToast('❌ Не удалось сохранить: '+(err&&err.message||err)); });
+}
+
+var _invClosureSource = null;
+
+function invAdmOpenClosureImport(){
+  if(!session || session.role!=='shopadmin') return;
+  var panel = document.getElementById('invClosureImport');
+  panel.hidden = !panel.hidden;
+  var select = document.getElementById('invClosureShop');
+  if(!select.options.length) getShopNames().forEach(function(shop){ select.add(new Option(shop,shop)); });
+}
+
+async function _invClosureLoadDay(shop,date){
+  return (await _stockHistoryShifts(shop,date)).map(function(doc){
+    return Object.assign(doc.data(),{id:doc.id});
+  });
+}
+
+async function invAdmFindClosureWriteoffs(button){
+  if(!session || session.role!=='shopadmin') return;
+  var shop = gv('invClosureShop'), date = gv('invClosureDate');
+  var status = document.getElementById('invClosureStatus');
+  var choices = document.getElementById('invClosureChoices');
+  if(!shop || !date){ status.textContent = 'Укажите магазин и дату.'; return; }
+  _invClosureSource = null;
+  choices.textContent = '';
+  button.disabled = true;
+  status.textContent = 'Загружаю списания…';
+  try{
+    var entries = _missingArticleClosureEntries(await _invClosureLoadDay(shop,date));
+    _invClosureSource = {shop:shop,date:date,entries:entries};
+    status.textContent = entries.length?'Отметьте только списания, которыми оформили фактически вывезенный товар.':
+      'Поштучных списаний в закрытых сменах за эту дату нет.';
+    if(!entries.length) return;
+    choices.innerHTML = entries.map(function(row,index){
+      var entry = row.entry;
+      var qty = entry.items.reduce(function(total,item){ return total+Number(item.qty); },0);
+      var desc = [_missingArticleTime(entry.ts),entry.label,entry.woInvNum,entry.goodsType==='dr'?'ДР товар':'Дерево',
+        entry.items.length+' поз.',qty+' шт.',fmt(entry.amount||0)].filter(Boolean).join(' · ');
+      var sample = entry.items.slice(0,4).map(function(item){
+        return [_missingArticleNumber(item),item.name,item.reason].filter(Boolean).join(' ');
+      }).join(', ');
+      return '<label class="card" style="display:block"><input type="checkbox" value="'+index+'"> '+_iaEsc(desc)+
+        '<div>'+_iaEsc(sample+(entry.items.length>4?'…':''))+'</div></label>';
+    }).join('')+'<button type="button" class="btn" onclick="invAdmSaveClosureInventory(this)">Создать отдельную инвентаризацию</button>';
+  }catch(err){ status.textContent = 'Не удалось прочитать списания. '+err.message; }
+  finally{ button.disabled = false; }
+}
+
+function _invClosureCountRows(selected){
+  return selected.flatMap(function(row){
+    return row.entry.items.map(function(item){
+      return {num:_missingArticleNumber(item),name:String(item.name).trim(),species:String(item.species||''),
+        size:String(item.size||''),price:Number(item.price),countedQty:Number(item.qty),
+        goodsType:item.goodsType||row.entry.goodsType||'derevo'};
+    });
+  });
+}
+
+async function invAdmSaveClosureInventory(button){
+  if(!session || session.role!=='shopadmin') return;
+  var source = _invClosureSource;
+  var status = document.getElementById('invClosureStatus');
+  var choices = document.getElementById('invClosureChoices');
+  if(!source || gv('invClosureShop')!==source.shop || gv('invClosureDate')!==source.date){
+    status.textContent = 'Загрузите списания для выбранного магазина и даты.';
+    return;
+  }
+  var selected = Array.from(choices.querySelectorAll('input:checked')).map(function(input){
+    return source.entries[Number(input.value)];
+  });
+  if(!selected.length){ status.textContent = 'Выберите списания для переноса.'; return; }
+  if(!confirm('Создать инвентаризацию «'+source.shop+'» за '+_iaDateRu(source.date)+' из выбранных списаний ('+selected.length+')?')) return;
+  button.disabled = true;
+  document.querySelector('#invClosureImport button').disabled = true;
+  status.textContent = 'Проверяю списания и сохраняю инвентаризацию…';
+  try{
+    var shop = source.shop, date = source.date;
+    var sessions = db.collection('iz_inventory_sessions');
+    var marker = db.collection('iz_settings').doc('invClosure_'+date+'_'+encodeURIComponent(shop));
+    var markerSnap = await marker.get({source:'server'});
+    if(markerSnap.exists){
+      status.textContent = 'Инвентаризация при закрытии уже есть в списке за '+_iaDateRu(date)+'.';
+      await renderInvAdmin();
+      return;
+    }
+    var day = await _invClosureLoadDay(shop,date);
+    var candidates = _missingArticleClosureEntries(day);
+    var fresh = selected.map(function(row){
+      return candidates.find(function(candidate){
+        return candidate.shiftId===row.shiftId && candidate.entry.id===row.entry.id && _invOpeningEqual(candidate.entry,row.entry);
+      });
+    });
+    if(fresh.some(function(row){return !row;})) throw new Error('Списания изменились. Загрузите список заново.');
+    var rows = _invClosureCountRows(fresh);
+    if(rows.some(function(row){return !row.name || !Number.isFinite(row.price) || row.price<0 ||
+      !['derevo','dr'].includes(row.goodsType);})){
+      throw new Error('В списаниях есть позиция без названия, цены или категории.');
+    }
+    var now = new Date().toISOString();
+    var who = session.name||session.sellerName||'Администратор';
+    var sourceEntries = fresh.map(function(row){return {shiftId:row.shiftId,entryId:row.entry.id};});
+    var docs = [];
+    for(var gt of ['derevo','dr']){
+      var items = rows.filter(function(row){return row.goodsType===gt;});
+      if(!items.length) continue;
+      var ref = sessions.doc();
+      var meta = {id:ref.id,shopName:shop,inventoryDate:date,goodsType:gt,mode:'closure',status:'completed',
+        startedAt:now,completedAt:now,startedBy:who,importedBy:who,snapshot:{},sourceEntries:sourceEntries};
+      docs.push({ref:ref,data:meta});
+      for(var offset=0;offset<items.length;offset+=400){
+        var batch = db.batch();
+        items.slice(offset,offset+400).forEach(function(item,index){
+          var seq = offset+index;
+          var key = 'closure_'+seq;
+          batch.set(_invCountRef(ref.id,key),Object.assign({},item,{sessionId:ref.id,itemKey:key,countedBy:who,
+            countedAt:now,seq:seq,soldQty:0,isNew:false,imported:true}));
+        });
+        await batch.commit();
+      }
+    }
+    await db.runTransaction(async function(transaction){
+      if((await transaction.get(marker)).exists) throw new Error('Инвентаризация за эту дату уже создана.');
+      docs.forEach(function(doc){transaction.set(doc.ref,doc.data);});
+      transaction.set(marker,{sessionIds:docs.map(function(doc){return doc.ref.id;}),createdAt:now});
+    });
+    choices.textContent = '';
+    status.textContent = 'Инвентаризация при закрытии сохранена · '+rows.length+' поз.';
+    try{ logAction('INVENTORY_FROM_CLOSURE',{shop:shop,date:date,sourceEntries:sourceEntries}); }catch(err){ console.warn(err); }
+    await renderInvAdmin();
+    invAdmOpen(_invAdmGroupKey(shop,date,true));
+  }catch(err){ status.textContent = 'Не удалось создать инвентаризацию. '+err.message; }
+  finally{
+    button.disabled = false;
+    document.querySelector('#invClosureImport button').disabled = false;
+  }
+}
+
+async function invAdmCheckClosureArticles(button){
+  var cur = _invAdmCur;
+  if(!cur || !cur.closure || !session || session.role!=='shopadmin') return;
+  var status = document.getElementById('invClosureAuditStatus');
+  var results = document.getElementById('invClosureAuditResults');
+  button.disabled = true;
+  status.textContent = 'Сравниваю с остатком до списания…';
+  results.textContent = '';
+  try{
+    var inputs = await Promise.all([
+      _invClosureLoadDay(cur.shopName,cur.date),
+      db.collection('iz_inventory_protocols').where('shopName','==',cur.shopName).get({source:'server'})
+    ]);
+    var candidates = _missingArticleClosureEntries(inputs[0]);
+    var selected = cur.sessions[0].sourceEntries.map(function(row){
+      return candidates.find(function(candidate){return candidate.shiftId===row.shiftId && candidate.entry.id===row.entryId;});
+    });
+    if(!selected.length || selected.some(function(row){return !row;})) throw new Error('В смене отсутствует исходное списание.');
+    var protocols = inputs[1].docs.map(function(doc){return doc.data();})
+      .filter(function(p){return p.date && p.date<=cur.date && Array.isArray(p.parts);})
+      .sort(function(a,b){return b.date.localeCompare(a.date);});
+    if(!protocols.length || (protocols[1] && protocols[0].date===protocols[1].date)){
+      throw new Error('Нужен сохранённый протокол предыдущей инвентаризации.');
+    }
+    var day = _missingArticleClosureSnapshot(inputs[0],selected).shifts;
+    var period = await _stockHistoryReplayPeriod(cur.shopName,protocols[0],cur.date,null,day);
+    if(_invAdmCur!==cur) return;
+    var counted = {categories:cur.sessions.map(function(item){return item.goodsType;}),rows:_invAdmAllRows().map(function(row){
+      return Object.assign({},row.rec,{qty:row.rec.countedQty});
+    })};
+    _renderMissingArticleReview(cur.shopName,'closure_'+cur.date+'_'+encodeURIComponent(cur.shopName),period,counted,
+      _iaDateRu(protocols[0].date)+' — до списания '+_iaDateRu(cur.date),status,results);
+  }catch(err){ status.textContent = 'Не удалось сверить. '+err.message; }
+  finally{ button.disabled = false; }
 }
