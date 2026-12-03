@@ -777,7 +777,10 @@ function invSaveCount(key, isNew){
 // Товар без артикула (частый случай для Дерева — авторские штучные изделия) заносится через
 // отдельные поля рядом с поиском по артикулу, а не как запасной вариант "не нашли — добавим" —
 // тип товара берётся из самого пересчёта, выбирать его тут не нужно и нечем перепутать.
+var _invManualSavePending = false;
 function invSaveNewItem(){
+  if(_invManualSavePending || _invFinalizePending || !_invSession) return;
+  var current = _invSession;
   var name = (gv('invNewName')||'').trim();
   if(!name){ showToast('Введите название'); return; }
   var price = parseFloat(gv('invNewPrice'))||0;
@@ -807,16 +810,23 @@ function invSaveNewItem(){
     countedQty:finalQty, countedBy:(session.sellerName||session.name||'—'), countedAt:new Date().toISOString(),
     isNew: !collidesWithSnapshot
   };
-  _invCounts[key] = rec;
-  try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(rec)
-      .catch(function(){ showToast('⚠️ Сохранено на устройстве, но не отправилось в облако'); });
-  }catch(e){}
-  ['invNewNum','invNewName','invNewSpecies','invNewPrice'].forEach(function(id){ var el=document.getElementById(id); if(el) el.value=''; });
-  var qtyEl = document.getElementById('invNewQty'); if(qtyEl) qtyEl.value='1';
-  _invRenderCountHeader();
-  _invRenderCountBody();
-  showToast('✅ '+name+' — учтено '+finalQty+' шт.');
+  if(existing && existing.soldQty) rec.soldQty = existing.soldQty;
+  _invManualSavePending = true;
+  return Promise.resolve().then(function(){
+    return db.collection('iz_inventory_counts').doc(current.id+'_'+key).set(rec);
+  }).then(function(){
+    if(_invSession!==current) return;
+    _invCounts[key] = rec;
+    ['invNewNum','invNewName','invNewSpecies','invNewPrice'].forEach(function(id){
+      var el = document.getElementById(id); if(el) el.value = '';
+    });
+    var qtyEl = document.getElementById('invNewQty'); if(qtyEl) qtyEl.value = '1';
+    _invRenderCountHeader();
+    _invRenderCountBody();
+    showToast('✅ '+name+' — учтено '+finalQty+' шт.');
+  }).catch(function(err){
+    showToast('❌ Позиция не сохранена: '+(err.message||err)+'. Повторите запись.');
+  }).finally(function(){ _invManualSavePending = false; });
 }
 function invGoToReport(){
   var total = Object.keys(_invSession.snapshot).length;
@@ -972,17 +982,36 @@ function _invApplyRowReal(row){
     showToast('❌ Не удалось найти открытую смену: '+(err&&err.message||err));
   });
 }
+var _invFinalizePending = false;
 function invFinalizeSession(){
   if(!_invSession) return;
+  if(_invManualSavePending || _invFinalizePending){
+    showToast('Дождитесь сохранения'); return;
+  }
+  if(['invNewNum','invNewName','invNewSpecies','invNewPrice'].some(function(id){
+    return String(gv(id)||'').trim();
+  })){
+    showToast('В ручной форме есть незанесённая позиция. Нажмите «Занести вручную».');
+    var input = document.getElementById('invNewName');
+    if(input) input.scrollIntoView({block:'center'});
+    return;
+  }
   if(_invAdminMode){
-    // Админ тут правда транскрибирует готовый лист и решает сам, когда всё сверено — для него кнопка
-    // по-прежнему завершает инвентаризацию по-настоящему.
-    if(!confirm('Завершить инвентаризацию? Досчитать позже будет нельзя — можно будет только посмотреть итог в истории.')) return;
-    _invSession.status = 'completed';
-    _invSession.completedAt = new Date().toISOString();
-    _invSession.completedBy = session.sellerName||session.name||'—';
-    try{ db.collection('iz_inventory_sessions').doc(_invSession.id).set(_invSession); }catch(e){}
-    showToast('✅ Инвентаризация завершена'); _invAdminReturn(); return;
+    if(!confirm('Завершить инвентаризацию?')) return;
+    var current = _invSession;
+    var completed = {status:'completed', completedAt:new Date().toISOString(),
+      completedBy:session.sellerName||session.name||'—'};
+    _invFinalizePending = true;
+    return Promise.resolve().then(function(){
+      return db.collection('iz_inventory_sessions').doc(current.id).set(completed, {merge:true});
+    }).then(function(){
+      if(_invSession!==current) return;
+      Object.assign(current, completed);
+      showToast('✅ Инвентаризация завершена');
+      _invAdminReturn();
+    }).catch(function(err){
+      showToast('❌ Не удалось завершить: '+(err.message||err));
+    }).finally(function(){ _invFinalizePending = false; });
   }
   // Обычный человек, проводящий инвентаризацию, кнопкой внизу больше НЕ завершает её сам — только
   // сохраняет то, что занесено (и без того уже сохранено в облако по каждой позиции сразу), не запирая
