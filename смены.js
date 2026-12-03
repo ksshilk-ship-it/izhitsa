@@ -4883,6 +4883,9 @@ function _renderShiftView(){
     '</div>'+
     '<input class="fi" id="sv_tovarReason" placeholder="Причина правки (обязательно)..." style="margin:0;padding:8px;margin-bottom:8px">'+
     '<button onclick="svSaveTovar()" style="width:100%;padding:9px;background:#c8f060;border:none;border-radius:9px;font-weight:700;font-size:12px;color:#0f0f13;cursor:pointer">💾 Сохранить остатки</button>'+
+    ((sh.goodsMornSource==='manual' && !_shiftInventoryOpening(sh,'goodsMorning') ||
+      sh.goodsDrMornSource==='manual' && !_shiftInventoryOpening(sh,'goodsDrMorning'))
+      ? '<button type="button" class="btn" onclick="svResumeGoodsAuto()">Вернуть автоостаток и продолжить пересчёт</button>' : '')+
     '<button onclick="svCascadeGoodsOnly()" style="width:100%;margin-top:6px;padding:9px;background:#22222e;border:1px solid #60c8f0;border-radius:9px;font-weight:700;font-size:12px;color:#60c8f0;cursor:pointer">➡️ Пересчитать смены дальше по датам (без изменения этой)</button>'+
   '</div>';
   var dateBody = '<div style="font-size:11px;color:#8888aa;margin-bottom:10px">Смену открыли и закрыли не в тот день, но данные фактически относятся к другой дате (например, продавец забыл войти через «Восстановление смены» и просто открыл обычную)? Здесь можно перенести смену на нужную дату — время открытия/закрытия при этом не меняется, поменяется только дата, за которую смена считается в отчётах и в «Проверке дат».</div>'+
@@ -5981,9 +5984,28 @@ function cashCascadeApply(){
     var host = document.getElementById('ccResults'); if(host) host.innerHTML='';
   });
 }
-function svSaveTovar(){
+function svResumeGoodsAuto(){
+  var sh = _currentShiftView;
+  if(!sh || !session || session.role!=='shopadmin') return;
+  var prev = getPrevShiftByOpenOrder(sh.shopName,sh.openedAt||(sh.date+'T23:59:59'),sh.id||sh._id);
+  if(!prev){ showToast('Предыдущая смена не найдена'); return; }
+  var auto = {};
+  if(sh.goodsMornSource==='manual' && !_shiftInventoryOpening(sh,'goodsMorning') && Number.isFinite(prev.goodsEvening)){
+    auto.wood = prev.goodsEvening;
+  }
+  if(sh.goodsDrMornSource==='manual' && !_shiftInventoryOpening(sh,'goodsDrMorning') && Number.isFinite(prev.drGoodsEvening)){
+    auto.dr = prev.drGoodsEvening;
+  }
+  var details = [];
+  if(auto.wood!=null) details.push('Дерево: '+fmt(sh.goodsMorning||0)+' → '+fmt(auto.wood));
+  if(auto.dr!=null) details.push('ДР-товар: '+fmt(sh.goodsDrMorning||0)+' → '+fmt(auto.dr));
+  if(!details.length){ showToast('Нет ручного остатка, для которого можно взять предыдущий вечер'); return; }
+  if(!confirm('Перевести утро на автоостаток от '+prev.date+' и продолжить пересчёт смен?\n\n'+details.join('\n'))) return;
+  svSaveTovar(auto);
+}
+function svSaveTovar(auto){
   var reasonEl = document.getElementById('sv_tovarReason');
-  var reason=((reasonEl||{}).value||'').trim();
+  var reason=auto?'Возврат автоостатка по вечеру предыдущей смены':((reasonEl||{}).value||'').trim();
   if(!reason){
     showToast('⛔ Не сохранено! Укажите причину правки — поле подсвечено красным ниже');
     if(reasonEl){
@@ -6003,6 +6025,12 @@ function svSaveTovar(){
   var newEveInput = parseFloat((document.getElementById('sv_goodsEve')||{}).value)||0;
   var newDrMorn = parseFloat((document.getElementById('sv_drGoodsMorn')||{}).value)||0;
   var newDrEveInput = parseFloat((document.getElementById('sv_drGoodsEve')||{}).value)||0;
+  if(auto){
+    newMorn = auto.wood==null ? oldMorn : auto.wood;
+    newDrMorn = auto.dr==null ? oldDrMorn : auto.dr;
+    newEveInput = oldEve;
+    newDrEveInput = oldDrEve;
+  }
   var goodsEve = newEveInput;
   if(newEveInput === oldEve && newMorn !== oldMorn){
     goodsEve = oldEve + (newMorn - oldMorn);
@@ -6025,8 +6053,13 @@ function svSaveTovar(){
   // то есть незаметно. Теперь ручная правка через "Товар" сама метит себя как manual,
   // и каскад корректно останавливается на такой смене с предупреждением вместо тихой
   // перезаписи (см. needsReview в _cascadeGoodsForward).
-  _currentShiftView.goodsMornSource = 'manual';
-  _currentShiftView.goodsDrMornSource = 'manual';
+  if(auto){
+    if(auto.wood!=null) _currentShiftView.goodsMornSource = 'auto';
+    if(auto.dr!=null) _currentShiftView.goodsDrMornSource = 'auto';
+  }else{
+    _currentShiftView.goodsMornSource = 'manual';
+    _currentShiftView.goodsDrMornSource = 'manual';
+  }
   _currentShiftView.editedBy=(session&&(session.name||session.sellerName))||'admin';
   _currentShiftView.editedAt=new Date().toISOString();
   _currentShiftView.editReason=reason;
