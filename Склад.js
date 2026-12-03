@@ -5970,16 +5970,55 @@ async function _stockHistoryShifts(shop,date){
 async function _stockHistoryReadProtocol(doc,shop,date){
   var protocol = await db.collection('iz_inventory_protocols').doc(doc.id).get({source:'server'});
   if(!protocol.exists || protocol.data().date!==date || protocol.data().shopName!==shop) return null;
-  var p = protocol.data();
-  var lists = await Promise.all(p.parts.map(function(id){ return db.collection('iz_inventory_protocols').doc(id).get({source:'server'}); }));
-  return {categories:Object.keys(p.totals||{}),rows:lists.flatMap(function(d){
+  return _stockHistoryProtocolRows(protocol.data());
+}
+async function _stockHistoryProtocolRows(protocol){
+  var lists = await Promise.all(protocol.parts.map(function(id){
+    return db.collection('iz_inventory_protocols').doc(id).get({source:'server'});
+  }));
+  return {date:protocol.date,categories:Object.keys(protocol.totals||{}),rows:lists.flatMap(function(d){
     return JSON.parse(d.data().countsJson);
   }).map(function(it){
     return Object.assign({},it,{num:_invRealArtOf(it,''),qty:it.countedQty||0});
   })};
 }
-function _stockHistoryReplayDay(baseline,shifts){
-  var stock = [], unresolved = [];
+async function _stockHistoryFromEarlierProtocol(shop,date){
+  var snap = await db.collection('iz_inventory_protocols').where('shopName','==',shop).get({source:'server'});
+  var protocol = snap.docs.map(function(doc){return doc.data();}).filter(function(p){
+    return p.date && p.date<date && Array.isArray(p.parts);
+  }).sort(function(a,b){return b.date.localeCompare(a.date);})[0];
+  if(!protocol) return null;
+  var results = await Promise.all([
+    _stockHistoryProtocolRows(protocol),
+    db.collection('iz_shifts').where('date','>=',protocol.date).where('date','<',date).get({source:'server'})
+  ]);
+  var shifts = results[1].docs.map(function(doc){return doc.data();}).filter(function(sh){
+    return sh.shopName===shop && !sh._deleted && !sh.isRestoreShift;
+  }).sort(function(a,b){
+    return a.date.localeCompare(b.date) || String(a.openedAt||'').localeCompare(String(b.openedAt||''));
+  });
+  var ids = new Set();
+  shifts.forEach(function(sh){
+    (sh.journal||[]).forEach(function(e){
+      if(e.type==='receive' && e.invId && !e.isRevaluation && !(e.items||[]).length) ids.add(e.invId);
+    });
+  });
+  var invoices = new Map();
+  await Promise.all(Array.from(ids).map(async function(id){
+    for(var collection of ['iz_invoices','iz_manual_invoices']){
+      var doc = await db.collection(collection).doc(id).get({source:'server'});
+      if(!doc.exists) continue;
+      var inv = doc.data();
+      if(inv.status==='accepted' && !inv.isRevaluation && (inv.destName||inv.shopName)===shop){
+        invoices.set(id,inv); break;
+      }
+    }
+  }));
+  var result = _stockHistoryReplayDay(results[0],shifts,invoices);
+  return Object.assign(result,{categories:results[0].categories,date:protocol.date});
+}
+function _stockHistoryReplayDay(baseline,shifts,invoices){
+  var stock = [], unresolved = [], countedInvoices = new Set();
   function key(it){ return _invStockCanon(it.num,it.name,it.species,it.price,it.goodsType); }
   function sameNamePrice(a,b){
     function norm(v){ return String(v||'').trim().toLowerCase(); }
@@ -6002,9 +6041,17 @@ function _stockHistoryReplayDay(baseline,shifts){
       if(!['sale','writeoff','receive','return','staff'].includes(e.type)) return;
       var incoming = e.type==='receive' || e.type==='return';
       var items = e.items||[];
+      if(e.type==='receive' && e.invId && !e.isRevaluation){
+        if(countedInvoices.has(e.invId)) return;
+        var inv = invoices && invoices.get(e.invId);
+        if(!items.length && inv) items = (inv.acceptedItems||inv.items||[]).map(function(it){
+          return Object.assign({goodsType:inv.goodsType},it);
+        });
+        if(items.length) countedInvoices.add(e.invId);
+      }
       if(e.type==='staff' && !items.length && e.article) items = [e];
       if(!items.length || e.isRevaluation){
-        unresolved.push((e.label||e.type)+' · '+fmt(e.amount||0)); return;
+        unresolved.push(sh.date+' · '+(e.label||e.type)+' · '+fmt(e.amount||0)); return;
       }
       items.forEach(function(raw){
         var it = Object.assign({}, raw, {num:_invRealArtOf({num:raw.num||raw.article||raw.artNum},''),
@@ -6032,7 +6079,7 @@ function _stockHistoryReplayDay(baseline,shifts){
           });
           if(new Set(candidates.map(key)).size<=1) qty = takeFrom(candidates,qty);
         }
-        if(qty) unresolved.push((it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.');
+        if(qty) unresolved.push(sh.date+' · '+(it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.');
       });
     });
     if((sh.goodsReceives||[]).length && !entries.some(function(e){return e.type==='receive';}) ||
@@ -6066,23 +6113,22 @@ async function loadStockHistory(button){
         rows = JSON.parse(opening.data().rowsJson);
         source = 'Снимок при открытии первой смены';
       }else{
-        var day = new Date(date+'T00:00:00Z');
-        day.setUTCDate(day.getUTCDate()-1);
-        var previousDate = day.toISOString().slice(0,10);
-        var previous = await _stockHistoryShifts(shop,previousDate);
-        var baseline = previous.length ? await _stockHistoryReadProtocol(previous[0],shop,previousDate) : null;
-        if(!baseline){
+        var result = await _stockHistoryFromEarlierProtocol(shop,date);
+        if(!result){
           output.textContent = 'Поштучный остаток на утро не сохранён. В смене есть суммы: дерево '+fmt(first.data().goodsMorning||0)+
             ', ДР '+fmt(first.data().goodsDrMorning||0)+'.';
           return;
         }
-        var result = _stockHistoryReplayDay(baseline,previous.map(function(doc){return doc.data();}));
         rows = result.rows;
-        categories = baseline.categories;
-        source = 'Расчёт от инвентаризации '+_iaDateRu(previousDate);
+        categories = result.categories;
+        source = 'Расчёт от инвентаризации '+_iaDateRu(result.date);
         if(result.unresolved.length){
-          output.innerHTML = '<p>Для расчёта остались несопоставленные движения ('+result.unresolved.length+').</p>'+
+          _renderStockHistory(output,rows,shop+' · '+_iaDateRu(date)+' · '+source+' · предварительно',categories);
+          var warning = document.createElement('details');
+          warning.style.cssText = 'margin-bottom:10px;color:#f0c060';
+          warning.innerHTML = '<summary>Нужно сверить движения ('+result.unresolved.length+')</summary>'+
             result.unresolved.map(function(label){return '<div>• '+_iaEsc(label)+'</div>';}).join('');
+          output.prepend(warning);
           return;
         }
       }
