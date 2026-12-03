@@ -1226,7 +1226,10 @@ function _invAdmRender(){
     html += '<div style="font-size:10.5px;color:#555568;margin-bottom:6px">Сравнение по отдельным изделиям на САМУ ДАТУ инвентаризации не строится (остатки по количеству на прошлую дату не хранятся).</div>';
     html += '<button type="button" onclick="invAdmShowItemDiscrepancies()" style="padding:8px 12px;margin-bottom:12px;background:#1a1f2e;border:1px solid #f0c060;border-radius:8px;color:#f0c060;font-size:11px;font-weight:700;cursor:pointer">📊 Расхождения по товарам — с текущим остатком</button>';
   }
-  html += '<button type="button" onclick="invAdmStockPreview()" style="width:100%;padding:10px;margin-bottom:12px;background:#1a2e1e;border:1px solid #60f090;border-radius:10px;color:#60f090;font-size:12px;font-weight:700;cursor:pointer">📦 Поставить остатки на склад по инвентаризации'+(cur.sessions.some(function(x){ return x.stockAppliedAt; })?' (уже ставили)':'')+'</button>';
+  if(cur.shifts.length){
+    html += '<button type="button" class="btn sec" onclick="invAdmOpeningPreview()">Поставить остаток на утро по инвентаризации · Протокол</button>';
+  }
+  html += '<button type="button" onclick="invAdmStockPreview()" style="width:100%;padding:10px;margin-bottom:12px;background:#1a2e1e;border:1px solid #60f090;border-radius:10px;color:#60f090;font-size:12px;font-weight:700;cursor:pointer">📦 Пересчитать текущий склад по инвентаризации'+(cur.sessions.some(function(x){ return x.stockAppliedAt; })?' (уже ставили)':'')+'</button>';
   html += '<div style="display:flex;gap:6px;margin-bottom:8px"><input class="fi" id="invAdmFilter" placeholder="🔍 Поиск по списку внесённого..." oninput="invAdmSetFilter(this.value)" style="margin:0;padding:8px;flex:1" value="'+_iaEsc(cur.filter)+'">'+
     '<button type="button" onclick="invAdmToggleSummary()" title="Сводка по наименованиям — где могут быть задвоения" style="padding:8px 10px;background:'+(_invAdmSummaryMode?'#60c8f0':'none')+';border:1px solid #60c8f0;border-radius:8px;color:'+(_invAdmSummaryMode?'#0f0f13':'#60c8f0')+';font-size:12px;font-weight:700;cursor:pointer;flex-shrink:0">📊 Сводка</button>'+
     '<button type="button" onclick="invAdmAddItem()" style="padding:8px 12px;background:#f0c060;border:none;border-radius:8px;color:#0f0f13;font-size:12px;font-weight:700;cursor:pointer;flex-shrink:0">➕ Позиция</button></div>';
@@ -1234,6 +1237,134 @@ function _invAdmRender(){
   body.innerHTML = html;
   _invAdmRenderItems();
 }
+// Историческая точка отсчёта хранится в протоколе. Текущий склад пересчитывается отдельной операцией.
+function _invOpeningPlan(cur, shift){
+  var before = {goodsMorning:shift.goodsMorning||0, goodsDrMorning:shift.goodsDrMorning||0,
+    goodsEvening:shift.goodsEvening||0, drGoodsEvening:shift.drGoodsEvening||0};
+  var after = Object.assign({}, before);
+  var totals = {};
+  ['derevo','dr'].forEach(function(gt){
+    if(!cur.sessions.some(function(s){ return (s.goodsType||'derevo')===gt; })) return;
+    var total = _invAdmTotals(gt);
+    totals[gt] = {qty:total.qty, sum:total.sum};
+    var morning = gt==='dr'?'goodsDrMorning':'goodsMorning';
+    var evening = gt==='dr'?'drGoodsEvening':'goodsEvening';
+    after[morning] = total.sum;
+    after[evening] += after[morning]-before[morning];
+    after[gt==='dr'?'goodsDrMornSource':'goodsMornSource'] = 'manual';
+  });
+  var expected = _calcShiftExpectedEvening(Object.assign({}, shift, after));
+  after._lastCalcEveWood = expected.goodsWood;
+  after._lastCalcEveDr = expected.goodsDr;
+  return {before:before, after:after, totals:totals};
+}
+function _invOpeningSummary(plan){
+  return ['derevo','dr'].filter(function(gt){ return plan.totals[gt]; }).map(function(gt){
+    var t = plan.totals[gt], field = gt==='dr'?'goodsDrMorning':'goodsMorning';
+    var diff = t.sum-plan.before[field];
+    return '<p><b>'+(gt==='dr'?'ДР-товар':'Дерево')+'</b> · '+t.qty+' шт. · '+_iaMoney(plan.before[field])+
+      ' → '+_iaMoney(t.sum)+' ('+(diff>0?'+':'')+_iaMoney(diff)+')</p>';
+  }).join('');
+}
+function invAdmOpeningPreview(){
+  var cur = _invAdmCur, body = document.getElementById('invAdmBody');
+  if(!cur || !cur.shifts.length || !body) return;
+  var shift = cur.shifts[0];
+  var ref = db.collection('iz_inventory_protocols').doc(shift.id);
+  var back = '<button class="btn sec" onclick="_invAdmRender()">← Инвентаризация</button>';
+  body.innerHTML = back+'<p>Загружаю протокол…</p>';
+  ref.get({source:'server'}).then(function(doc){
+    if(_invAdmCur!==cur) return;
+    if(doc.exists){
+      var saved = doc.data();
+      body.innerHTML = back+'<h3>Протокол утреннего остатка</h3>'+_invOpeningSummary(saved)+
+        '<p>'+_iaEsc(saved.createdBy)+' · '+_iaEsc(new Date(saved.createdAt).toLocaleString('ru-RU'))+'</p>'+
+        '<p>Для листов, занесённых задним числом, исходный снимок относится ко времени ввода листа.</p>'+
+        '<button class="btn sec" onclick="invAdmDownloadOpening()">Скачать поштучный перечень и исходные снимки</button>';
+      return;
+    }
+    if(!shift.closedAt || cur.sessions.some(function(s){ return s.status!=='completed'; })){
+      body.innerHTML = back+'<p>Для корректировки завершите все листы и закройте первую смену за этот день.</p>';
+      return;
+    }
+    var plan = _invOpeningPlan(cur, shift);
+    body.innerHTML = back+'<h3>Остаток на утро '+_iaDateRu(cur.date)+'</h3>'+_invOpeningSummary(plan)+
+      '<p>Проверьте, что листы отражают остаток до всех продаж за день. Текущий склад пересчитывается отдельно.</p>'+
+      '<label><input id="invOpeningConfirmed" type="checkbox"> Листы содержат полный остаток на утро, включая уже проданные в этот день изделия</label>'+
+      '<button class="btn sec" onclick="invAdmApplyOpening(this)">Записать утро и сохранить протокол</button>';
+  }).catch(function(err){ if(_invAdmCur===cur) body.innerHTML = back+'<p>Не удалось открыть: '+_iaEsc(err.message)+'</p>'; });
+}
+async function invAdmApplyOpening(button){
+  var cur = _invAdmCur, checked = document.getElementById('invOpeningConfirmed');
+  if(!cur || !checked || !checked.checked){ showToast('Подтвердите состав утреннего остатка'); return; }
+  button.disabled = true;
+  try{
+    var shift = cur.shifts[0], plan = _invOpeningPlan(cur, shift);
+    var shiftRef = db.collection('iz_shifts').doc(shift.id);
+    var books = db.collection('iz_inventory_protocols');
+    var protocol = books.doc(shift.id);
+    var createdAt = new Date().toISOString();
+    var createdBy = session.sellerName||session.name||'—';
+    var copies = await Promise.all(cur.sessions.map(async function(s){
+      var snap = await db.collection('iz_inventory_counts').where('sessionId','==',s.id).get({source:'server'});
+      var counts = {};
+      snap.forEach(function(doc){ var r = doc.data(); counts[r.itemKey||doc.id] = r; });
+      var shown = cur.counts[s.id]||{};
+      if(JSON.stringify(counts)!==JSON.stringify(shown)) throw new Error('Листы изменились. Откройте инвентаризацию заново.');
+      return {id:s.id, counts:Object.values(counts)};
+    }));
+    var patch = Object.assign({}, plan.after, {editedAt:createdAt, editedBy:createdBy,
+      editReason:'Утренний остаток по инвентаризации от '+cur.date});
+    await db.runTransaction(async function(tx){
+      var docs = await Promise.all([tx.get(protocol), tx.get(shiftRef)].concat(copies.map(function(c){
+        return tx.get(db.collection('iz_inventory_sessions').doc(c.id));
+      })));
+      if(docs[0].exists) throw new Error('Протокол уже сохранён');
+      var fresh = docs[1].data();
+      if(!fresh || fresh.date!==cur.date || fresh.shopName!==cur.shopName || !fresh.closedAt ||
+        fresh.editedAt!==shift.editedAt || JSON.stringify(fresh.journal||[])!==JSON.stringify(shift.journal||[]) ||
+        Object.keys(plan.before).some(function(k){ return (fresh[k]||0)!==plan.before[k]; })){
+        throw new Error('Смена изменилась. Откройте инвентаризацию заново.');
+      }
+      var parts = copies.map(function(c,i){
+        var source = docs[i+2].data();
+        if(!source || source.shopName!==cur.shopName || _iaSessDate(source)!==cur.date || source.status!=='completed'){
+          throw new Error('Листы изменились. Откройте инвентаризацию заново.');
+        }
+        var part = books.doc(shift.id+'_source_'+c.id);
+        tx.set(part, {sessionId:c.id, snapshotJson:JSON.stringify(source.snapshot||{}),
+          snapshotCreatedAt:source.startedAt||'', backdated:!!source.backdated, countsJson:JSON.stringify(c.counts)});
+        return part.id;
+      });
+      tx.set(protocol, Object.assign({}, plan, {createdAt:createdAt, createdBy:createdBy, shopName:cur.shopName,
+        date:cur.date, shiftId:shift.id, parts:parts}));
+      tx.update(shiftRef, patch);
+    });
+    Object.assign(shift, patch);
+    showToast('✅ Утро записано, протокол сохранён');
+    if(_invAdmCur===cur) invAdmOpeningPreview();
+  }catch(err){
+    showToast('❌ '+err.message);
+  }finally{ button.disabled = false; }
+}
+async function invAdmDownloadOpening(){
+  try{
+    var col = db.collection('iz_inventory_protocols');
+    var doc = await col.doc(_invAdmCur.shifts[0].id).get({source:'server'});
+    var protocol = doc.data();
+    var parts = await Promise.all(protocol.parts.map(async function(id){
+      var part = (await col.doc(id).get({source:'server'})).data();
+      return {sessionId:part.sessionId, snapshotCreatedAt:part.snapshotCreatedAt, backdated:part.backdated,
+        snapshot:JSON.parse(part.snapshotJson), counts:JSON.parse(part.countsJson)};
+    }));
+    var url = URL.createObjectURL(new Blob([JSON.stringify({protocol:protocol, lists:parts},null,2)], {type:'application/json'}));
+    var link = document.createElement('a');
+    link.href = url; link.download = 'Инвентаризация '+protocol.shopName+' '+protocol.date+'.json';
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); },1000);
+  }catch(err){ showToast('❌ Не удалось скачать протокол: '+err.message); }
+}
+
 function _invAdmAllRows(){
   var cur = _invAdmCur, rows = [];
   cur.sessions.forEach(function(x){ var m = cur.counts[x.id]||{}; Object.keys(m).forEach(function(k){ rows.push({sid:x.id, key:k, rec:m[k], gt:x.goodsType||'derevo'}); }); });
