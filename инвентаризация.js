@@ -1280,7 +1280,8 @@ function invAdmOpeningPreview(){
       body.innerHTML = back+'<h3>Протокол утреннего остатка</h3>'+_invOpeningSummary(saved)+
         '<p>'+_iaEsc(saved.createdBy)+' · '+_iaEsc(new Date(saved.createdAt).toLocaleString('ru-RU'))+'</p>'+
         '<p>Для листов, занесённых задним числом, исходный снимок относится ко времени ввода листа.</p>'+
-        '<button class="btn sec" onclick="invAdmDownloadOpening()">Скачать отчёт для просмотра и печати</button>';
+        '<button class="btn sec" onclick="invAdmDownloadOpening()">Скачать отчёт для просмотра и печати</button>'+
+        '<button class="btn sec" onclick="invAdmDownloadOpening(true)">Скачать файл для загрузки в приложение (.json)</button>';
       return;
     }
     if(!shift.closedAt || cur.sessions.some(function(s){ return s.status!=='completed'; })){
@@ -1424,7 +1425,7 @@ function _invOpeningReportHtml(protocol, parts){
     '<section><h2>Исходные системные снимки</h2><p>Снимки сделаны при вводе листов. Для листов, занесённых задним числом, дата снимка отличается от даты инвентаризации. Один товар может повторяться в нескольких снимках.</p>'+
     snapshots+'</section></body></html>';
 }
-async function invAdmDownloadOpening(){
+async function invAdmDownloadOpening(forImport){
   try{
     var col = db.collection('iz_inventory_protocols');
     var doc = await col.doc(_invAdmCur.shifts[0].id).get({source:'server'});
@@ -1434,9 +1435,11 @@ async function invAdmDownloadOpening(){
       return {sessionId:part.sessionId, snapshotCreatedAt:part.snapshotCreatedAt, backdated:part.backdated,
         snapshot:JSON.parse(part.snapshotJson), counts:JSON.parse(part.countsJson)};
     }));
-    var url = URL.createObjectURL(new Blob([_invOpeningReportHtml(protocol,parts)], {type:'text/html;charset=utf-8'}));
+    var content = forImport ? JSON.stringify({format:'izhitsa-inventory-opening-v1',protocol:protocol,lists:parts},null,2) :
+      _invOpeningReportHtml(protocol,parts);
+    var url = URL.createObjectURL(new Blob([content], {type:forImport?'application/json':'text/html;charset=utf-8'}));
     var link = document.createElement('a');
-    link.href = url; link.download = 'Инвентаризация '+protocol.shopName+' '+protocol.date+'.html';
+    link.href = url; link.download = 'Инвентаризация '+protocol.shopName+' '+protocol.date+(forImport?'.json':'.html');
     document.body.appendChild(link); link.click(); link.remove();
     setTimeout(function(){ URL.revokeObjectURL(url); },1000);
   }catch(err){ showToast('❌ Не удалось скачать протокол: '+err.message); }
@@ -2056,6 +2059,50 @@ function invImpRefreshTargets(){
 function _invImpNum(v){
   var t = String(v==null?'':v).replace(/\s/g,'').replace(/₽|руб\.?|р\./gi,'').replace(',','.');
   if(t==='') return null; var n = parseFloat(t); return isNaN(n) ? null : n;
+}
+async function invImpLoadOpeningFile(input){
+  var file = input.files[0];
+  input.value = '';
+  if(!file) return;
+  if(_invImpRows.length || _invImpRevertSourceSid){
+    showToast('Откройте новую загрузку, чтобы не смешать списки'); return;
+  }
+  try{
+    var data = JSON.parse(await file.text());
+    if(data.format!=='izhitsa-inventory-opening-v1' || !Array.isArray(data.lists) || !data.protocol){
+      throw new Error('Выберите JSON-файл, скачанный из протокола инвентаризации');
+    }
+    var shop = document.getElementById('invImpShop'), date = document.getElementById('invImpDate');
+    var gt = document.getElementById('invImpType').value;
+    if(!Array.from(shop.options).some(function(o){ return o.value===data.protocol.shopName; }) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(data.protocol.date||'') || (date.max && data.protocol.date>date.max)){
+      throw new Error('Проверьте магазин и дату в файле');
+    }
+    var stock = getStock()[data.protocol.shopName]||{};
+    var loaded = data.lists.flatMap(function(list){ return list.counts; }).filter(function(row){
+      return (row.goodsType||'derevo')===gt;
+    }).map(function(row){
+      var price = Number(row.price), qty = Number(row.countedQty), sold = Number(row.soldQty||0);
+      if(typeof row.name!=='string' || !row.name.trim() ||
+        [price,qty,sold].some(function(n){ return !Number.isFinite(n) || n<0; }) || sold>qty){
+        throw new Error('В файле есть строка с неверным названием, ценой или количеством');
+      }
+      var num = _invRealArtOf(row,'');
+      return {num:num,name:row.name,species:String(row.species||''),price:price,qty:qty,sold:sold,
+        inSystem:!!num && !!stock[num],issues:[]};
+    });
+    if(!loaded.length) throw new Error('В файле нет позиций выбранной категории');
+    if(_invImpRows.length || _invImpRevertSourceSid) throw new Error('Список изменился. Откройте новую загрузку.');
+    shop.value = data.protocol.shopName;
+    date.value = data.protocol.date;
+    _invImpRows = loaded;
+    invImpRefreshTargets();
+    invImpFillRefLists();
+    _invImpRender();
+    showToast('✅ Загружено в предпросмотр: '+loaded.length+' поз.');
+  }catch(err){
+    showToast('❌ '+err.message);
+  }
 }
 function invImpParse(){
   var raw = (document.getElementById('invImpText')||{}).value || '';
