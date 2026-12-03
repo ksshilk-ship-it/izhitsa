@@ -1280,7 +1280,7 @@ function invAdmOpeningPreview(){
       body.innerHTML = back+'<h3>Протокол утреннего остатка</h3>'+_invOpeningSummary(saved)+
         '<p>'+_iaEsc(saved.createdBy)+' · '+_iaEsc(new Date(saved.createdAt).toLocaleString('ru-RU'))+'</p>'+
         '<p>Для листов, занесённых задним числом, исходный снимок относится ко времени ввода листа.</p>'+
-        '<button class="btn sec" onclick="invAdmDownloadOpening()">Скачать поштучный перечень и исходные снимки</button>';
+        '<button class="btn sec" onclick="invAdmDownloadOpening()">Скачать отчёт для просмотра и печати</button>';
       return;
     }
     if(!shift.closedAt || cur.sessions.some(function(s){ return s.status!=='completed'; })){
@@ -1383,6 +1383,47 @@ async function invAdmApplyOpening(button){
     button.textContent = label;
   }
 }
+function _invOpeningReportHtml(protocol, parts){
+  function table(headers, rows){
+    return '<table><thead><tr>'+headers.map(function(cell){ return '<th>'+_iaEsc(cell)+'</th>'; }).join('')+
+      '</tr></thead><tbody>'+rows.map(function(row){
+        return '<tr>'+row.map(function(cell){ return '<td>'+_iaEsc(cell)+'</td>'; }).join('')+'</tr>';
+      }).join('')+'</tbody></table>';
+  }
+  function goodsLabel(gt){ return gt==='dr'?'ДР-товар':'Дерево'; }
+  function dateTime(ts){ return ts ? new Date(ts).toLocaleString('ru-RU') : '—'; }
+  function itemRow(item, qty, key){
+    return [_invRealArtOf(item,key||item.itemKey)||'—',item.name||'—',item.species||'—',
+      _iaMoney(item.price||0),qty,_iaMoney(qty*(item.price||0))];
+  }
+  var headers = ['Артикул','Наименование','Порода / характеристика','Цена','Кол-во','Сумма'];
+  var title = protocol.shopName+' · Инвентаризация '+_iaDateRu(protocol.date);
+  var counted = parts.flatMap(function(part,i){
+    return part.counts.map(function(item){
+      return [i+1,goodsLabel(item.goodsType)].concat(itemRow(item,item.countedQty||0),[item.soldQty||0]);
+    });
+  });
+  var snapshots = parts.map(function(part,i){
+    var keys = Object.keys(part.snapshot);
+    return '<h3>Лист '+(i+1)+'</h3><p>Снимок при вводе листа: '+_iaEsc(dateTime(part.snapshotCreatedAt))+'</p>'+
+      (keys.length ? table(['Ключ склада','Категория'].concat(headers), keys.map(function(key){
+        var item = part.snapshot[key];
+        return [key,goodsLabel(item.goodsType)].concat(itemRow(item,item.qty||0,key));
+      })) : '<p>Снимок для этого листа отсутствует.</p>');
+  }).join('');
+  return '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'+
+    '<title>'+_iaEsc(title)+'</title><style>'+
+    'body{font:15px/1.5 system-ui,sans-serif;color:#202621;margin:32px auto;padding:0 16px;max-width:1100px}'+
+    'table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0 24px}th,td{text-align:left;padding:7px;border:1px solid #ccd5ce}'+
+    'th{background:#e8f1e9}tbody tr:nth-child(even){background:#f5f8f5}section{overflow:auto}'+
+    '@media print{body{margin:0;padding:0}section{overflow:visible}thead{display:table-header-group}tr{break-inside:avoid}h2,h3{break-after:avoid}}'+
+    '</style></head><body><h1>'+_iaEsc(title)+'</h1><p>Протокол составлен '+_iaEsc(dateTime(protocol.createdAt))+
+    ' · '+_iaEsc(protocol.createdBy)+'</p><h2>Остаток на утро</h2>'+_invOpeningSummary(protocol)+
+    '<section><h2>Поштучный перечень на утро</h2>'+
+    table(['Лист','Категория'].concat(headers,['Продано во время пересчёта']),counted)+'</section>'+
+    '<section><h2>Исходные системные снимки</h2><p>Снимки сделаны при вводе листов. Для листов, занесённых задним числом, дата снимка отличается от даты инвентаризации. Один товар может повторяться в нескольких снимках.</p>'+
+    snapshots+'</section></body></html>';
+}
 async function invAdmDownloadOpening(){
   try{
     var col = db.collection('iz_inventory_protocols');
@@ -1393,9 +1434,9 @@ async function invAdmDownloadOpening(){
       return {sessionId:part.sessionId, snapshotCreatedAt:part.snapshotCreatedAt, backdated:part.backdated,
         snapshot:JSON.parse(part.snapshotJson), counts:JSON.parse(part.countsJson)};
     }));
-    var url = URL.createObjectURL(new Blob([JSON.stringify({protocol:protocol, lists:parts},null,2)], {type:'application/json'}));
+    var url = URL.createObjectURL(new Blob([_invOpeningReportHtml(protocol,parts)], {type:'text/html;charset=utf-8'}));
     var link = document.createElement('a');
-    link.href = url; link.download = 'Инвентаризация '+protocol.shopName+' '+protocol.date+'.json';
+    link.href = url; link.download = 'Инвентаризация '+protocol.shopName+' '+protocol.date+'.html';
     document.body.appendChild(link); link.click(); link.remove();
     setTimeout(function(){ URL.revokeObjectURL(url); },1000);
   }catch(err){ showToast('❌ Не удалось скачать протокол: '+err.message); }
