@@ -1291,60 +1291,91 @@ function invAdmOpeningPreview(){
     body.innerHTML = back+'<h3>Остаток на утро '+_iaDateRu(cur.date)+'</h3>'+_invOpeningSummary(plan)+
       '<p>Проверьте, что листы отражают остаток до всех продаж за день. Текущий склад пересчитывается отдельно.</p>'+
       '<label><input id="invOpeningConfirmed" type="checkbox"> Листы содержат полный остаток на утро, включая уже проданные в этот день изделия</label>'+
-      '<button class="btn sec" onclick="invAdmApplyOpening(this)">Записать утро и сохранить протокол</button>';
+      '<button class="btn" onclick="invAdmApplyOpening(this)">Записать утро и сохранить протокол</button>'+
+      '<p id="invOpeningStatus" role="status" style="margin-top:8px;color:#f0c060"></p>';
   }).catch(function(err){ if(_invAdmCur===cur) body.innerHTML = back+'<p>Не удалось открыть: '+_iaEsc(err.message)+'</p>'; });
+}
+function _invOpeningStable(value){
+  if(Array.isArray(value)) return value.map(_invOpeningStable);
+  if(!value || typeof value!=='object') return value;
+  return Object.fromEntries(Object.keys(value).sort().map(function(key){ return [key,_invOpeningStable(value[key])]; }));
+}
+function _invOpeningEqual(a,b){
+  return JSON.stringify(_invOpeningStable(a))===JSON.stringify(_invOpeningStable(b));
+}
+function _invOpeningFields(data){
+  return Object.fromEntries(Object.entries(data).map(function(pair){
+    var value = pair[1], field;
+    if(typeof value==='number') field = {doubleValue:value};
+    else if(typeof value==='string') field = {stringValue:value};
+    else if(typeof value==='boolean') field = {booleanValue:value};
+    else if(Array.isArray(value)) field = {arrayValue:{values:value.map(function(x){ return {stringValue:x}; })}};
+    else field = {mapValue:{fields:_invOpeningFields(value)}};
+    return [pair[0],field];
+  }));
 }
 async function invAdmApplyOpening(button){
   var cur = _invAdmCur, checked = document.getElementById('invOpeningConfirmed');
   if(!cur || !checked || !checked.checked){ showToast('Подтвердите состав утреннего остатка'); return; }
   button.disabled = true;
+  var status = document.getElementById('invOpeningStatus');
+  status.textContent = 'Сверяю смену и листы с сервером…';
+  var query = '?key='+encodeURIComponent(_fsRestKey());
+  function read(path){ return _fsRestFetch(_FS_REST+'/'+path+query); }
+  function post(path,data){
+    return _fsRestFetch(_FS_REST+path+query,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+  }
+  function decode(doc){ return _fsVal({mapValue:{fields:doc.fields}}); }
   try{
     var shift = cur.shifts[0], plan = _invOpeningPlan(cur, shift);
-    var shiftRef = db.collection('iz_shifts').doc(shift.id);
-    var books = db.collection('iz_inventory_protocols');
-    var protocol = books.doc(shift.id);
     var createdAt = new Date().toISOString();
     var createdBy = session.sellerName||session.name||'—';
-    var copies = await Promise.all(cur.sessions.map(async function(s){
-      var snap = await db.collection('iz_inventory_counts').where('sessionId','==',s.id).get({source:'server'});
+    var results = await Promise.all([read('iz_shifts/'+encodeURIComponent(shift.id))].concat(cur.sessions.map(async function(s){
+      var results = await Promise.all([
+        read('iz_inventory_sessions/'+encodeURIComponent(s.id)),
+        post(':runQuery',{structuredQuery:{from:[{collectionId:'iz_inventory_counts'}],where:{fieldFilter:{
+          field:{fieldPath:'sessionId'},op:'EQUAL',value:{stringValue:s.id}
+        }}}})
+      ]);
       var counts = {};
-      snap.forEach(function(doc){ var r = doc.data(); counts[r.itemKey||doc.id] = r; });
-      var shown = cur.counts[s.id]||{};
-      if(JSON.stringify(counts)!==JSON.stringify(shown)) throw new Error('Листы изменились. Откройте инвентаризацию заново.');
-      return {id:s.id, counts:Object.values(counts)};
-    }));
+      results[1].forEach(function(result){
+        if(!result.document) return;
+        var row = decode(result.document);
+        counts[row.itemKey||result.document.name.split('/').pop()] = row;
+      });
+      if(!_invOpeningEqual(counts,cur.counts[s.id]||{})) throw new Error('Листы изменились. Откройте инвентаризацию заново.');
+      var source = decode(results[0]);
+      if(source.shopName!==cur.shopName || _iaSessDate(source)!==cur.date || source.status!=='completed'){
+        throw new Error('Листы изменились. Откройте инвентаризацию заново.');
+      }
+      return {sessionId:s.id, snapshotJson:JSON.stringify(source.snapshot||{}), snapshotCreatedAt:source.startedAt||'',
+        backdated:!!source.backdated, countsJson:JSON.stringify(Object.values(counts))};
+    })));
+    var rawShift = results.shift(), fresh = decode(rawShift);
+    if(fresh.date!==cur.date || fresh.shopName!==cur.shopName || !fresh.closedAt ||
+      fresh.editedAt!==shift.editedAt || !_invOpeningEqual(fresh.journal||[],shift.journal||[]) ||
+      Object.keys(plan.before).some(function(k){ return (fresh[k]||0)!==plan.before[k]; })){
+      throw new Error('Смена изменилась. Откройте инвентаризацию заново.');
+    }
+    var protocolBase = rawShift.name.split('/iz_shifts/')[0]+'/iz_inventory_protocols/';
+    function create(id,data){
+      return {update:{name:protocolBase+id,fields:_invOpeningFields(data)},currentDocument:{exists:false}};
+    }
+    var parts = results.map(function(part){ return shift.id+'_source_'+part.sessionId; });
+    var writes = results.map(function(part,i){ return create(parts[i],part); });
+    writes.push(create(shift.id,Object.assign({},plan,{createdAt:createdAt,createdBy:createdBy,
+      shopName:cur.shopName,date:cur.date,shiftId:shift.id,parts:parts})));
     var patch = Object.assign({}, plan.after, {editedAt:createdAt, editedBy:createdBy,
       editReason:'Утренний остаток по инвентаризации от '+cur.date});
-    await db.runTransaction(async function(tx){
-      var docs = await Promise.all([tx.get(protocol), tx.get(shiftRef)].concat(copies.map(function(c){
-        return tx.get(db.collection('iz_inventory_sessions').doc(c.id));
-      })));
-      if(docs[0].exists) throw new Error('Протокол уже сохранён');
-      var fresh = docs[1].data();
-      if(!fresh || fresh.date!==cur.date || fresh.shopName!==cur.shopName || !fresh.closedAt ||
-        fresh.editedAt!==shift.editedAt || JSON.stringify(fresh.journal||[])!==JSON.stringify(shift.journal||[]) ||
-        Object.keys(plan.before).some(function(k){ return (fresh[k]||0)!==plan.before[k]; })){
-        throw new Error('Смена изменилась. Откройте инвентаризацию заново.');
-      }
-      var parts = copies.map(function(c,i){
-        var source = docs[i+2].data();
-        if(!source || source.shopName!==cur.shopName || _iaSessDate(source)!==cur.date || source.status!=='completed'){
-          throw new Error('Листы изменились. Откройте инвентаризацию заново.');
-        }
-        var part = books.doc(shift.id+'_source_'+c.id);
-        tx.set(part, {sessionId:c.id, snapshotJson:JSON.stringify(source.snapshot||{}),
-          snapshotCreatedAt:source.startedAt||'', backdated:!!source.backdated, countsJson:JSON.stringify(c.counts)});
-        return part.id;
-      });
-      tx.set(protocol, Object.assign({}, plan, {createdAt:createdAt, createdBy:createdBy, shopName:cur.shopName,
-        date:cur.date, shiftId:shift.id, parts:parts}));
-      tx.update(shiftRef, patch);
-    });
+    writes.push({update:{name:rawShift.name,fields:_invOpeningFields(patch)},updateMask:{fieldPaths:Object.keys(patch)},
+      currentDocument:{updateTime:rawShift.updateTime}});
+    status.textContent = 'Записываю остаток и протокол…';
+    await post(':commit',{writes:writes});
     Object.assign(shift, patch);
     showToast('✅ Утро записано, протокол сохранён');
     if(_invAdmCur===cur) invAdmOpeningPreview();
   }catch(err){
-    showToast('❌ '+err.message);
+    status.textContent = 'Не удалось подтвердить запись. '+err.message+' Проверьте протокол перед повтором.';
   }finally{ button.disabled = false; }
 }
 async function invAdmDownloadOpening(){
