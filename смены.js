@@ -4506,6 +4506,90 @@ async function sendShiftReview(button){
   }finally{ button.disabled = false; }
 }
 
+function _adminPriceKey(sale,index){
+  return sale.id+'|'+index;
+}
+function _adminPriceLine(item,note){
+  return [item.num||item.article||item.art,item.name,
+    'учётная '+fmt(note.basePrice)+' · в продаже '+fmt(note.salePrice),
+    'разница '+(note.salePrice>note.basePrice?'+':'−')+fmt(Math.abs(note.salePrice-note.basePrice))
+  ].filter(Boolean).join(' · ');
+}
+function _adminPriceNotesForShift(sh,sales){
+  var notes = sh.adminPriceNotes||{};
+  return sales.flatMap(function(sale){
+    return (sale.items||[]).flatMap(function(item,index){
+      var note = notes[_adminPriceKey(sale,index)];
+      if(note) return [_adminPriceLine(note,note)];
+      var warning = String(item.diffNote||'').split(' · ').filter(function(part){
+        return /^(⚠️\s*)?Цена:/i.test(part);
+      }).join(' · ');
+      return warning?[[item.num||item.article||item.art,item.name,warning].filter(Boolean).join(' · ')]:[];
+    });
+  });
+}
+function _adminPriceSaleForm(sh,sale,saleIndex){
+  if(!session || session.role!=='shopadmin' || !sh.closedAt || sh._deleted || !sale.id || !(sale.items||[]).length) return '';
+  var notes = sh.adminPriceNotes||{};
+  var hasNote = sale.items.some(function(item,index){return !!notes[_adminPriceKey(sale,index)];});
+  return '<details style="margin:6px 0"'+(hasNote?' open':'')+'><summary style="cursor:pointer;color:#f0c060">'+
+    (hasNote?'Расхождение цены':'Пометка о цене')+'</summary>'+
+    sale.items.map(function(item,index){
+      var note = notes[_adminPriceKey(sale,index)];
+      var label = [item.num||item.article||item.art,item.name,fmt(Number(item.price)||0)].filter(Boolean).join(' · ');
+      return '<div style="margin:6px 0"><div>'+_mshEsc(note?_adminPriceLine(note,note):label)+'</div>'+
+        (note && note.reason?'<div class="u-fs11-gray">'+_mshEsc(note.reason)+'</div>':'')+
+        '<label class="fl">Учётная цена за штуку<input class="fi" type="number" min="0" step="0.01" value="'+(note?Number(note.basePrice):'')+'"></label>'+
+        '<label class="fl">Примечание<input class="fi" maxlength="240" value="'+_mshEsc(note && note.reason||'')+'"></label>'+
+        '<button type="button" class="btn sec" onclick="saveAdminPriceNote('+saleIndex+','+index+',this)">Сохранить для администратора</button>'+
+        '<div role="status"></div></div>';
+    }).join('')+'</details>';
+}
+async function saveAdminPriceNote(saleIndex,itemIndex,button){
+  var sh = _currentShiftView;
+  if(!session || session.role!=='shopadmin' || !sh || !sh.closedAt || sh._deleted || button.disabled) return;
+  var sale = (sh.journal||[]).filter(function(entry){return entry.type==='sale';})[saleIndex];
+  var item = sale && (sale.items||[])[itemIndex];
+  var status = button.nextElementSibling;
+  if(!sale || !sale.id || !item) return;
+  var base = button.parentElement.querySelector('input[type="number"]');
+  var reason = button.parentElement.querySelector('input[maxlength]').value.trim();
+  var basePrice = Number(base.value), salePrice = Number(item.price);
+  if(!base.value || !Number.isFinite(basePrice) || basePrice<0 || !Number.isFinite(salePrice) || salePrice===basePrice){
+    status.textContent = 'Укажите учётную цену, которая отличается от цены в продаже.';
+    return;
+  }
+  var id = sh.id||sh._id;
+  if(!id) return;
+  button.disabled = true;
+  try{
+    var secret = '?key='+encodeURIComponent(_fsRestKey());
+    var doc = await _fsRestFetch(_FS_REST+'/iz_shifts/'+encodeURIComponent(id)+secret);
+    var remote = _fsVal({mapValue:{fields:doc.fields}});
+    var current = (remote.journal||[]).find(function(entry){return entry.id===sale.id && entry.type==='sale';});
+    if(remote._deleted || !remote.closedAt || !current || !_invOpeningEqual((current.items||[])[itemIndex],item)){
+      throw new Error('Продажа изменилась. Откройте смену заново.');
+    }
+    var notes = Object.assign({},remote.adminPriceNotes);
+    notes[_adminPriceKey(sale,itemIndex)] = {
+      num:String(item.num||item.article||item.art||''),name:String(item.name||''),basePrice:basePrice,salePrice:salePrice,
+      reason:reason,by:session.name||session.sellerName||'Администратор',at:new Date().toISOString()
+    };
+    var fields = _invOpeningFields({adminPriceNotes:notes});
+    await _fsRestFetch(_FS_REST+':commit'+secret,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({writes:[{update:{name:doc.name,fields:fields},
+        updateMask:{fieldPaths:['adminPriceNotes']},currentDocument:{updateTime:doc.updateTime}}]})});
+    remote.id = id;
+    remote.adminPriceNotes = notes;
+    try{ _applyServerShiftCopies([remote],true); }catch(err){ console.warn(err); }
+    if(_currentShiftView===sh){
+      sh.adminPriceNotes = notes;
+      _renderShiftView();
+    }
+  }catch(err){ status.textContent = 'Не удалось сохранить пометку. '+err.message; }
+  finally{ button.disabled = false; }
+}
+
 function _renderShiftView(){
   var sh = _currentShiftView; if(!sh) return;
   document.getElementById('editShiftTitle').textContent = sh.shopName + ' · ' + sh.date;
@@ -4781,7 +4865,7 @@ function _renderShiftView(){
               '<button onclick="svDeleteJEntry(\'sale\','+i+')" style="background:none;border:1px solid #3e2e2e;border-radius:6px;padding:3px 7px;color:#f06060;font-size:11px;cursor:pointer">✕</button>'+
             '</div>'+
           '</div>'+
-          itemsHtml+
+          itemsHtml+_adminPriceSaleForm(sh,s,i)+
         '</div>';
     });
     salesBody += '<div style="display:flex;justify-content:space-between;padding:8px 0;font-size:13px;font-weight:700"><span>Итого</span><span style="color:#c8f060">'+f(totalRev)+'</span></div>';
@@ -5396,8 +5480,13 @@ function _renderShiftView(){
   var pushFirestoreHtml='<button onpointerdown="event.preventDefault();svPushToFirestore(\''+sid2+'\')" style="width:100%;padding:9px;background:#1a2a1e;border:1px solid #60f090;border-radius:9px;font-weight:700;font-size:12px;color:#60f090;cursor:pointer;margin-bottom:8px">☁️ Синхронизировать смену в Firestore</button>';
   var recoverSalesHtml='<button onpointerdown="event.preventDefault();svRecoverSalesFromBackup(\''+sid2+'\')" style="width:100%;padding:9px;background:#1a1a2e;border:1px solid #f0c060;border-radius:9px;font-weight:700;font-size:12px;color:#f0c060;cursor:pointer;margin-bottom:8px">🛟 Сверить с подстраховкой (продажи/расходы/приходы/списания)</button>';
   var deleteShiftHtml = '<button onclick="svDeleteShift()" style="width:100%;padding:16px;background:#2e1a1a;border:2px solid #f06060;border-radius:12px;font-weight:700;font-size:14px;color:#f06060;cursor:pointer;margin-top:14px">🗑 Удалить смену целиком</button>';
+  var adminPriceLines = session && session.role==='shopadmin' ? _adminPriceNotesForShift(sh,sales) : [];
+  var adminPriceSummary = adminPriceLines.length ? '<details class="card" style="border-color:#f0c060"><summary>'+
+    'Расхождения цен · '+adminPriceLines.length+'</summary>'+
+    adminPriceLines.map(function(line){return '<div>'+_mshEsc(line)+'</div>';}).join('')+'</details>' : '';
   document.getElementById('editShiftBody').innerHTML =
     _shiftReviewForm(sh) +
+    adminPriceSummary +
     summaryHtml +
     headerHtml +
     acc('sales', '💰', 'Продажи', '#c8f060', sales.length||null, salesBody) +
