@@ -728,7 +728,7 @@ function lookupItem(num){
       if(!hint2){ hint2=document.createElement('div'); hint2.className='stock-qty-hint'; hint2.style.cssText='font-size:11px;color:#f0c060;margin-top:3px'; lr.appendChild(hint2); }
       hint2.textContent = found.invPending
         ? '⚠️ Найден в накладной '+(found.invNum||'')+', которую ещё не приняли — сначала примите её во вкладке «Приход»'
-        : '⚠️ Найден в накладной (не в локальном остатке этого устройства) — проверьте цену и породу';
+        : 'Найден в накладной'+(found.invNum?' №'+found.invNum:'')+' · проверьте данные';
     }
     siCalcAmt();
   } else {
@@ -754,13 +754,25 @@ function _siWhereIsNum(numStr, shopNm){
     showToast('№'+numStr+' нет ни на одном складе — проверьте номер или вносите «Без артикула»');
   }catch(e){}
 }
+function _siDescribeItemDiff(name,price,base){
+  if(!base) return [];
+  var normalize = function(value){ return String(value||'').trim().replace(/\s+/g,' ').toLowerCase(); };
+  var source = base.fromStock?'на складе':base.fromInvoiceOnly?
+    'в накладной'+(base.invNum?' №'+base.invNum:''):'в базе';
+  var parts = [];
+  if(normalize(name) && normalize(name)!==normalize(base.name)){
+    parts.push('Название: '+source+' «'+(String(base.name||'').trim()||'пусто')+'», в продаже «'+name+'»');
+  }
+  var basePrice = Number(base.price)||0;
+  if(price && price!==basePrice) parts.push('Цена: '+source+' '+fmt(basePrice)+', в продаже '+fmt(price));
+  return parts;
+}
 function checkItemDiff(){
-  const warn=document.getElementById('siDiffWarn'); if(!warn||!currentLookupItem) return;
-  const nm=(gv('siName')||'').trim(), pr=parseFloat(gv('siPrice'))||0;
-  const bNm=currentLookupItem.name||'', bPr=currentLookupItem.price||0;
-  const nd=nm&&nm!==bNm, pd=pr&&pr!==bPr;
-  if(nd||pd){ let m=[]; if(nd)m.push('Название'); if(pd)m.push('Цена: '+fmt(bPr)+' → '+fmt(pr)); warn.style.display='block'; warn.innerHTML='⚠️ Расхождение: '+m.join(', '); }
-  else warn.style.display='none';
+  const warn=document.getElementById('siDiffWarn'); if(!warn) return;
+  const name=(gv('siName')||'').trim(), price=parseFloat(gv('siPrice'))||0;
+  const parts=_siDescribeItemDiff(name,price,currentLookupItem);
+  warn.style.display=parts.length?'block':'none';
+  warn.textContent=parts.length?'⚠️ '+parts.join(' · '):'';
 }
 function resetSaleForm(){
   // Подсказки по названию (siSuggestNameM/siSuggestName) подставляют цену/артикул по
@@ -826,7 +838,8 @@ function addSaleItem(){
   if(lr&&lr.style.display!=='none'){
     name=(gv('siName')||'').trim(); price=parseFloat(gv('siPrice'))||0; species=(gv('siSpecies')||'').trim(); qty=parseFloat(gv('siQty'))||1;
     if(!name){showToast('Введите наименование');return;} if(!price){showToast('Введите цену');return;}
-    if(currentLookupItem){ const nd=name!==(currentLookupItem.name||''),pd=price!==(currentLookupItem.price||0); if(nd||pd){hasDiff=true;let m=[];if(nd)m.push('название');if(pd)m.push('цена (база: '+fmt(currentLookupItem.price)+')');diffNote='⚠️ '+m.join(', ');} }
+    const differences=_siDescribeItemDiff(name,price,currentLookupItem);
+    if(differences.length){ hasDiff=true; diffNote='⚠️ '+differences.join(' · '); }
   } else if(mb&&mb.style.display!=='none'){
     name=(gv('siNameM')||'').trim(); price=parseFloat(gv('siPriceM'))||0; species=_siGetCombinedSpeciesM().trim(); qty=parseFloat(gv('siQtyM'))||1;
     if(!name){showToast('Введите наименование');return;}
@@ -943,7 +956,7 @@ function renderSaleItems(){
       </div>
       <div class="sir-info"><div class="sir-name">${it.name}${it.species?` <span style="color:#f0c060;font-size:11px">· ${it.species}</span>`:''} <span style="font-size:10px;padding:1px 6px;border-radius:6px;background:${it.goodsType==='dr'?'#1e1a2e':'#1e2a14'};color:${it.goodsType==='dr'?'#a060f0':'#c8f060'}">${it.goodsType==='dr'?'🛍 ДР':'🌳 Дерево'}</span></div>
         <div class="sir-price" style="color:${it.hasDiff?'#f06060':'#c8f060'}">${(it.qty&&it.qty!==1)?(fmt(it.price)+' × '+it.qty+' = '+fmt(it.amt!=null?it.amt:it.price*it.qty)):fmt(it.amt!=null?it.amt:it.price)}</div>
-        ${it.hasDiff?`<div style="font-size:11px;color:#f06060;margin-top:2px">${it.diffNote}</div>`:''}
+        ${it.hasDiff?`<div style="font-size:11px;color:#f06060;margin-top:2px">${_mshEsc(it.diffNote)}</div>`:''}
       </div>
       <div style="display:flex;gap:4px;flex-shrink:0">
         <button class="sir-del" onpointerdown="event.preventDefault();_siCopyItem(${i})" style="background:#1a2a1e;border:1px solid #60f090;border-radius:6px;color:#60f090;font-size:10px;padding:3px 6px">📋</button>
