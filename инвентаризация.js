@@ -1227,7 +1227,7 @@ function _invAdmRender(){
     html += '<button type="button" onclick="invAdmShowItemDiscrepancies()" style="padding:8px 12px;margin-bottom:12px;background:#1a1f2e;border:1px solid #f0c060;border-radius:8px;color:#f0c060;font-size:11px;font-weight:700;cursor:pointer">📊 Расхождения по товарам — с текущим остатком</button>';
   }
   if(cur.shifts.length){
-    html += '<button type="button" class="btn sec" onclick="invAdmOpeningPreview()">Поставить остаток на утро по инвентаризации · Протокол</button>';
+    html += '<button type="button" class="btn" style="background:#c8f060;color:#0f0f13;margin-bottom:8px" onclick="invAdmOpeningPreview()">Поставить остаток на утро по инвентаризации · Протокол</button>';
   }
   html += '<button type="button" onclick="invAdmStockPreview()" style="width:100%;padding:10px;margin-bottom:12px;background:#1a2e1e;border:1px solid #60f090;border-radius:10px;color:#60f090;font-size:12px;font-weight:700;cursor:pointer">📦 Пересчитать текущий склад по инвентаризации'+(cur.sessions.some(function(x){ return x.stockAppliedAt; })?' (уже ставили)':'')+'</button>';
   html += '<div style="display:flex;gap:6px;margin-bottom:8px"><input class="fi" id="invAdmFilter" placeholder="🔍 Поиск по списку внесённого..." oninput="invAdmSetFilter(this.value)" style="margin:0;padding:8px;flex:1" value="'+_iaEsc(cur.filter)+'">'+
