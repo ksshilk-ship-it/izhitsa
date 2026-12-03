@@ -4819,6 +4819,7 @@ function _naAddRow(byName, name, species, price, qty, source, ref, pendingReason
 // но показывает и то, как именно порода была написана «как есть» — чтобы видеть реальные опечатки
 // и решать, какие ещё добавить в алиасы или в справочник пород.
 function loadSpeciesAudit(){
+  window._spScanComplete = false;
   var status = document.getElementById('spStatus');
   var results = document.getElementById('spResults');
   if(status){ status.style.display='block'; status.textContent='⏳ Собираю все значения породы дерева...'; }
@@ -4855,11 +4856,24 @@ function loadSpeciesAudit(){
       if(inv.isRevaluation) return;
       if((inv.goodsType||'derevo')==='dr') return;
       var field = inv.acceptedItems ? 'acceptedItems' : 'items';
-      var items = inv[field] || [];
-      items.forEach(function(it, idx){
+      (inv[field]||[]).forEach(function(it, idx){
         if((it.goodsType||inv.goodsType||'derevo')==='dr') return;
-        note(it.species, it.name, 'receive', it.qty||1, {kind:kind, id:doc.id, field:field, idx:idx, shop:inv.shopName, date:inv.acceptedDate||inv.date});
+        note(it.species, it.name, 'receive', it.qty||1, {kind:kind, id:doc.id, field:field, idx:idx, shop:inv.destName||inv.shopName, date:inv.acceptedDate||inv.date});
       });
+      if(field==='acceptedItems'){
+        (inv.items||[]).forEach(function(it,idx){
+          if((it.goodsType||inv.goodsType||'derevo')==='dr' || !String(it.species||'').trim()) return;
+          var raw = String(it.species).trim();
+          var group = byNorm[_woodSpeciesNormalize(raw).toLowerCase()];
+          if(group && group.variants[raw]){
+            group.changes.push({kind:kind,id:doc.id,field:'items',idx:idx,oldRaw:raw,
+              shop:inv.destName||inv.shopName,date:inv.acceptedDate||inv.date,itemName:it.name||''});
+          }else{
+            note(raw,it.name,'receive',it.qty||1,{kind:kind,id:doc.id,field:'items',idx:idx,
+              shop:inv.destName||inv.shopName,date:inv.acceptedDate||inv.date});
+          }
+        });
+      }
     });
   }
   var tasks = [
@@ -4901,6 +4915,7 @@ function loadSpeciesAudit(){
       else if(result==='error') status.textContent = '❌ Не удалось загрузить данные';
     }
     window._spData = byNorm;
+    window._spScanComplete = result==='ok';
     _renderSpeciesAudit();
   });
 }
@@ -5021,6 +5036,11 @@ function _renderSpeciesAudit(){
       var kEsc = k.replace(/'/g,"\\'");
       var editBtn = isEmpty ? '' : '<button type="button" onpointerdown="event.preventDefault();_spToggleRename('+idx+')" style="background:#22222e;border:1px solid #2e2e3e;border-radius:6px;width:24px;height:24px;color:#8888aa;font-size:12px;cursor:pointer;flex-shrink:0">✏️</button>';
       var renameHtml = renameOpen ? '<div style="padding:6px 10px 10px 20px">'+
+        '<label class="fl" for="spRenameFrom_'+idx+'">Как записано сейчас</label>'+
+        '<select class="fi" id="spRenameFrom_'+idx+'">'+variantKeys.map(function(v){
+          return '<option value="'+_iaEsc(v)+'"'+(v===variantKeys.find(function(raw){return raw!==g.label;})?' selected':'')+'>'+_iaEsc(v)+' · '+g.variants[v]+' зап.</option>';
+        }).join('')+'<option value="">Все написания в группе</option></select>'+
+        '<label class="fl" for="spRenameInput_'+idx+'">Заменить на</label>'+
         '<div style="display:flex;gap:6px;align-items:center">'+
           '<input type="text" id="spRenameInput_'+idx+'" value="'+g.label.replace(/"/g,'&quot;')+'" data-orig="'+g.label.replace(/"/g,'&quot;')+'" autocomplete="off" onfocus="_spRenameSugg('+idx+')" oninput="_spRenameSugg('+idx+')" style="flex:1;background:#13131a;border:1px solid #2e2e3e;border-radius:8px;padding:6px 8px;color:#f0f0f8;font-size:12px">'+
           '<button type="button" onclick="_speciesRenameApply(\''+kEsc+'\','+idx+')" style="background:#c8f060;border:none;border-radius:8px;padding:6px 10px;color:#0f0f13;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap">Применить</button>'+
@@ -5059,14 +5079,17 @@ function _renderSpeciesAudit(){
 // затираем поверх чужой более свежей правки.
 function _speciesRenameApply(key, idx){
   var data = window._spData; if(!data) return;
+  if(!window._spScanComplete){ showToast('Список загрузился не полностью. Соберите его заново перед заменой.'); return; }
   var g = data[key]; if(!g){ showToast('Группа не найдена — соберите список заново'); return; }
   var inputEl = document.getElementById('spRenameInput_'+idx);
   var newName = (inputEl && inputEl.value || '').trim();
   if(!newName){ showToast('Введите новое название породы'); return; }
-  if(newName.toLowerCase()===key){ showToast('Совпадает с текущим — менять нечего'); return; }
-  var changes = g.changes || [];
-  if(!changes.length){ showToast('Нет записей для переименования'); return; }
-  if(!confirm('Переименовать «'+g.label+'» в «'+newName+'» в '+changes.length+' запис'+(changes.length===1?'и':(changes.length<5?'ях':'ях'))+'? Открытые смены и непринятые накладные не тронутся — переименуются там при следующем запуске после закрытия/приёмки.')) return;
+  var from = (document.getElementById('spRenameFrom_'+idx)||{}).value || '';
+  var changes = (g.changes||[]).filter(function(ch){
+    return ch.oldRaw && ch.oldRaw!==newName && (!from || ch.oldRaw===from);
+  });
+  if(!changes.length){ showToast('Нет записей с выбранным написанием для замены'); return; }
+  if(!confirm('Заменить «'+(from||g.label)+'» на «'+newName+'»? Найдено строк: '+changes.length+'. Открытые смены и непринятые накладные будут пропущены.')) return;
   var byDoc = {};
   changes.forEach(function(ch){
     var dk = ch.kind+'_'+ch.id;
@@ -5095,6 +5118,7 @@ function _speciesRenameApply(key, idx){
         var sh = snap.data();
         if(_shIsShiftOpen(sh)){ skippedPending += u.items.length; return; }
         var journal = sh.journal||[];
+        var editedAt = new Date().toISOString();
         var count = 0;
         u.items.forEach(function(ch){
           var e = journal[ch.entryIdx];
@@ -5102,10 +5126,11 @@ function _speciesRenameApply(key, idx){
           var it = e.items[ch.itemIdx];
           if(String(it.species||'').trim()!==ch.oldRaw){ skippedChanged++; return; }
           it.species = newName;
+          e.editedAt = editedAt;
           count++;
         });
         if(!count) return;
-        return ref.set(_shiftForCloud(sh)).then(function(){ applied += count; });
+        return ref.update({journal:journal,editedAt:editedAt}).then(function(){ applied += count; });
       }).catch(function(err){ errors.push({kind:'смена', id:u.id, message:(err&&err.message)||String(err)}); });
     }
     var col = u.kind==='manual_invoice' ? 'iz_manual_invoices' : 'iz_invoices';
@@ -5129,7 +5154,7 @@ function _speciesRenameApply(key, idx){
   });
   Promise.all(tasks).then(function(){
     if(status) status.style.display='none';
-    try{ logAction('SPECIES_RENAME', {from:g.label, to:newName, applied:applied, skippedPending:skippedPending, skippedChanged:skippedChanged, failedDocs:errors.length}); }catch(e){}
+    try{ logAction('SPECIES_RENAME', {from:from||g.label, to:newName, applied:applied, skippedPending:skippedPending, skippedChanged:skippedChanged, failedDocs:errors.length}); }catch(e){}
     var msg = '✅ Переименовано: '+applied;
     if(skippedPending) msg += ' · пропущено (открыто): '+skippedPending;
     if(skippedChanged) msg += ' · пропущено (изменилось): '+skippedChanged;
