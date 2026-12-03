@@ -5961,6 +5961,89 @@ function openStockHistory(){
   document.getElementById('stockHistoryResult').textContent = '';
   openMo('stockHistoryMo');
 }
+async function _stockHistoryShifts(shop,date){
+  var snap = await db.collection('iz_shifts').where('date','==',date).get({source:'server'});
+  return snap.docs.filter(function(d){
+    var sh = d.data(); return sh.shopName===shop && !sh._deleted && !sh.isRestoreShift;
+  }).sort(function(a,b){ return String(a.data().openedAt||'').localeCompare(String(b.data().openedAt||'')); });
+}
+async function _stockHistoryReadProtocol(doc,shop,date){
+  var protocol = await db.collection('iz_inventory_protocols').doc(doc.id).get({source:'server'});
+  if(!protocol.exists || protocol.data().date!==date || protocol.data().shopName!==shop) return null;
+  var p = protocol.data();
+  var lists = await Promise.all(p.parts.map(function(id){ return db.collection('iz_inventory_protocols').doc(id).get({source:'server'}); }));
+  return {categories:Object.keys(p.totals||{}),rows:lists.flatMap(function(d){
+    return JSON.parse(d.data().countsJson);
+  }).map(function(it){
+    return Object.assign({},it,{num:_invRealArtOf(it,''),qty:it.countedQty||0});
+  })};
+}
+function _stockHistoryReplayDay(baseline,shifts){
+  var stock = [], unresolved = [];
+  function key(it){ return _invStockCanon(it.num,it.name,it.species,it.price,it.goodsType); }
+  function sameNamePrice(a,b){
+    function norm(v){ return String(v||'').trim().toLowerCase(); }
+    return norm(a.name)===norm(b.name) && Number(a.price)===Number(b.price);
+  }
+  function takeFrom(rows,qty){
+    rows.forEach(function(row){
+      var take = Math.min(row.qty,qty);
+      row.qty -= take; qty -= take;
+    });
+    return qty;
+  }
+  function add(it,qty){ stock.push(Object.assign({},it,{qty:qty})); }
+  baseline.rows.forEach(function(it){ add(it,it.qty); });
+  shifts.forEach(function(sh){
+    var journal = sh.journal||[];
+    if(!sh.closedAt){ unresolved.push('Смена не завершена'); return; }
+    var entries = journal.slice().sort(function(a,b){ return String(a.ts||'').localeCompare(String(b.ts||'')); });
+    entries.forEach(function(e){
+      if(!['sale','writeoff','receive','return','staff'].includes(e.type)) return;
+      var incoming = e.type==='receive' || e.type==='return';
+      var items = e.items||[];
+      if(e.type==='staff' && !items.length && e.article) items = [e];
+      if(!items.length || e.isRevaluation){
+        unresolved.push((e.label||e.type)+' · '+fmt(e.amount||0)); return;
+      }
+      items.forEach(function(raw){
+        var it = Object.assign({}, raw, {num:_invRealArtOf({num:raw.num||raw.article||raw.artNum},''),
+          name:raw.name||raw.item||'',price:Number(incoming && raw.factPrice!=null?raw.factPrice:raw.price)||0,
+          goodsType:raw.goodsType||e.goodsType||'derevo'});
+        if(!baseline.categories.includes(it.goodsType)) return;
+        var qty = Number(it.qty==null?1:it.qty);
+        if(!Number.isFinite(qty) || qty<=0 || raw.isRevaluation){
+          unresolved.push(it.name||it.num||e.type); return;
+        }
+        if(incoming){ add(it,qty); return; }
+        var exact = stock.filter(function(r){ return r.qty>0 && key(r)===key(it); });
+        if(it.num && exact.length>1){
+          var refined = exact.filter(function(r){ return sameNamePrice(r,it); });
+          if(!refined.length){
+            unresolved.push('Неоднозначный артикул №'+it.num); return;
+          }
+          exact = refined;
+        }
+        qty = takeFrom(exact,qty);
+        if(qty && it.goodsType==='derevo' && it.species && !/^\d+$/.test(it.num)){
+          var candidates = stock.filter(function(r){
+            return r.qty>0 && r.goodsType==='derevo' && !String(r.species||'').trim() &&
+              !/^\d+$/.test(r.num) && sameNamePrice(r,it);
+          });
+          if(new Set(candidates.map(key)).size<=1) qty = takeFrom(candidates,qty);
+        }
+        if(qty) unresolved.push((it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.');
+      });
+    });
+    if((sh.goodsReceives||[]).length && !entries.some(function(e){return e.type==='receive';}) ||
+       (sh.drGoodsReceives||[]).length && !entries.some(function(e){return e.type==='receive' && e.goodsType==='dr';}) ||
+       (sh.goodsWriteoffs||[]).length && !entries.some(function(e){return e.type==='writeoff';}) ||
+       (sh.drGoodsWriteoffs||[]).length && !entries.some(function(e){return e.type==='writeoff' && e.goodsType==='dr';})){
+      unresolved.push('Есть движение в старом отчёте без поштучной записи');
+    }
+  });
+  return {rows:stock,unresolved:unresolved};
+}
 async function loadStockHistory(button){
   var shop = gv('stockHistoryShop'), date = gv('stockHistoryDate');
   var output = document.getElementById('stockHistoryResult');
@@ -5968,32 +6051,41 @@ async function loadStockHistory(button){
   button.disabled = true;
   output.textContent = 'Загружаю остаток…';
   try{
-    var snap = await db.collection('iz_shifts').where('date','==',date).get({source:'server'});
-    var shifts = snap.docs.filter(function(d){
-      var sh = d.data(); return sh.shopName===shop && !sh._deleted && !sh.isRestoreShift;
-    }).sort(function(a,b){ return String(a.data().openedAt||'').localeCompare(String(b.data().openedAt||'')); });
+    var shifts = await _stockHistoryShifts(shop,date);
     if(!shifts.length){ output.textContent = 'На эту дату нет смены выбранного магазина.'; return; }
     var first = shifts[0];
-    var protocol = await db.collection('iz_inventory_protocols').doc(first.id).get({source:'server'});
+    var protocol = await _stockHistoryReadProtocol(first,shop,date);
     var rows, source, categories;
-    if(protocol.exists && protocol.data().date===date && protocol.data().shopName===shop){
-      var lists = await Promise.all(protocol.data().parts.map(function(id){
-        return db.collection('iz_inventory_protocols').doc(id).get({source:'server'});
-      }));
-      rows = lists.flatMap(function(d){ return JSON.parse(d.data().countsJson); }).map(function(it){
-        return Object.assign({},it,{num:_invRealArtOf(it,''),qty:it.countedQty||0});
-      });
-      categories = Object.keys(protocol.data().totals||{});
+    if(protocol){
+      rows = protocol.rows;
+      categories = protocol.categories;
       source = 'По протоколу инвентаризации';
     }else{
       var opening = await db.collection('iz_stock_openings').doc(first.id).get({source:'server'});
-      if(!opening.exists){
-        output.textContent = 'Поштучный остаток на утро не сохранён. В смене есть суммы: дерево '+fmt(first.data().goodsMorning||0)+
-          ', ДР '+fmt(first.data().goodsDrMorning||0)+'.';
-        return;
+      if(opening.exists){
+        rows = JSON.parse(opening.data().rowsJson);
+        source = 'Снимок при открытии первой смены';
+      }else{
+        var day = new Date(date+'T00:00:00Z');
+        day.setUTCDate(day.getUTCDate()-1);
+        var previousDate = day.toISOString().slice(0,10);
+        var previous = await _stockHistoryShifts(shop,previousDate);
+        var baseline = previous.length ? await _stockHistoryReadProtocol(previous[0],shop,previousDate) : null;
+        if(!baseline){
+          output.textContent = 'Поштучный остаток на утро не сохранён. В смене есть суммы: дерево '+fmt(first.data().goodsMorning||0)+
+            ', ДР '+fmt(first.data().goodsDrMorning||0)+'.';
+          return;
+        }
+        var result = _stockHistoryReplayDay(baseline,previous.map(function(doc){return doc.data();}));
+        rows = result.rows;
+        categories = baseline.categories;
+        source = 'Расчёт от инвентаризации '+_iaDateRu(previousDate);
+        if(result.unresolved.length){
+          output.innerHTML = '<p>Для расчёта остались несопоставленные движения ('+result.unresolved.length+').</p>'+
+            result.unresolved.map(function(label){return '<div>• '+_iaEsc(label)+'</div>';}).join('');
+          return;
+        }
       }
-      rows = JSON.parse(opening.data().rowsJson);
-      source = 'Снимок при открытии первой смены';
     }
     _renderStockHistory(output,rows,shop+' · '+_iaDateRu(date)+' · '+source,categories);
   }catch(err){ output.textContent = 'Не удалось загрузить остаток: '+err.message; }
