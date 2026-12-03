@@ -6049,6 +6049,7 @@ async function _stockHistoryReplayPeriod(shop,protocol,date,openingShifts){
 function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
   var stock = [], unresolved = [], late = [], countedInvoices = new Set();
   var waiting = new Map();
+  function unitPrice(price){ return price>0 ? ' × '+fmt(price) : ''; }
   function nextDate(date){
     var d = new Date(date+'T00:00:00Z');
     d.setUTCDate(d.getUTCDate()+1);
@@ -6059,7 +6060,7 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
     pending.forEach(function(sale){
       if(!qty || !sale.qty || date<sale.date || date>sale.through) return;
       var take = Math.min(qty,sale.qty);
-      late.push('№'+it.num+' · '+sale.name+' · '+take+' шт. · продажа '+sale.date+' → '+(label||'приход')+' '+date);
+      late.push('№'+it.num+' · '+sale.name+' · '+take+' шт.'+unitPrice(sale.price)+' · продажа '+sale.date+' → '+(label||'приход')+' '+date);
       sale.qty -= take; qty -= take;
     });
     return qty;
@@ -6126,7 +6127,7 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
         if(isIndividualArticle(it) && exact.length>1){
           var refined = exact.filter(function(r){ return sameNamePrice(r,it); });
           if(!refined.length){
-            unresolved.push('Неоднозначный артикул №'+it.num); return;
+            unresolved.push('Неоднозначный артикул №'+it.num+unitPrice(it.price)); return;
           }
           exact = refined;
         }
@@ -6141,9 +6142,9 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
         if(qty && e.type==='sale' && it.num){
           var k = key(it);
           if(!waiting.has(k)) waiting.set(k,[]);
-          waiting.get(k).push({date:sh.date,through:nextDate(sh.date),num:it.num,name:it.name,qty:qty});
+          waiting.get(k).push({date:sh.date,through:nextDate(sh.date),num:it.num,name:it.name,price:it.price,qty:qty});
         }else if(qty){
-          unresolved.push(sh.date+' · '+(it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.');
+          unresolved.push(sh.date+' · '+(it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.'+unitPrice(it.price));
         }
       });
     });
@@ -6159,7 +6160,7 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
   (lookahead||[]).forEach(function(sh){ replay(sh,true); });
   waiting.forEach(function(sales){
     sales.forEach(function(sale){
-      if(sale.qty) unresolved.push(sale.date+' · №'+sale.num+' · '+sale.name+' · '+sale.qty+' шт.');
+      if(sale.qty) unresolved.push(sale.date+' · №'+sale.num+' · '+sale.name+' · '+sale.qty+' шт.'+unitPrice(sale.price));
     });
   });
   return {rows:stock,unresolved:unresolved,late:late};
