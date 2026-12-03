@@ -1291,7 +1291,7 @@ function invAdmOpeningPreview(){
     body.innerHTML = back+'<h3>Остаток на утро '+_iaDateRu(cur.date)+'</h3>'+_invOpeningSummary(plan)+
       '<p>Проверьте, что листы отражают остаток до всех продаж за день. Текущий склад пересчитывается отдельно.</p>'+
       '<label><input id="invOpeningConfirmed" type="checkbox"> Листы содержат полный остаток на утро, включая уже проданные в этот день изделия</label>'+
-      '<button class="btn" onclick="invAdmApplyOpening(this)">Записать утро и сохранить протокол</button>'+
+      '<button type="button" class="btn" style="background:#c8f060;color:#0f0f13" onclick="invAdmApplyOpening(this)">✅ Записать утро и сохранить протокол</button>'+
       '<p id="invOpeningStatus" role="status" style="margin-top:8px;color:#f0c060"></p>';
   }).catch(function(err){ if(_invAdmCur===cur) body.innerHTML = back+'<p>Не удалось открыть: '+_iaEsc(err.message)+'</p>'; });
 }
@@ -1317,7 +1317,9 @@ function _invOpeningFields(data){
 async function invAdmApplyOpening(button){
   var cur = _invAdmCur, checked = document.getElementById('invOpeningConfirmed');
   if(!cur || !checked || !checked.checked){ showToast('Подтвердите состав утреннего остатка'); return; }
+  var label = button.textContent;
   button.disabled = true;
+  button.textContent = '⏳ Сохраняю…';
   var status = document.getElementById('invOpeningStatus');
   status.textContent = 'Сверяю смену и листы с сервером…';
   var query = '?key='+encodeURIComponent(_fsRestKey());
@@ -1376,7 +1378,10 @@ async function invAdmApplyOpening(button){
     if(_invAdmCur===cur) invAdmOpeningPreview();
   }catch(err){
     status.textContent = 'Не удалось подтвердить запись. '+err.message+' Проверьте протокол перед повтором.';
-  }finally{ button.disabled = false; }
+  }finally{
+    button.disabled = false;
+    button.textContent = label;
+  }
 }
 async function invAdmDownloadOpening(){
   try{
