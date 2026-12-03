@@ -6061,7 +6061,12 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
     });
     return qty;
   }
-  function key(it){ return _invStockCanon(it.num,it.name,it.species,it.price,it.goodsType); }
+  function isIndividualArticle(it){ return /^\d+$/.test(it.num); }
+  function key(it){
+    var articleKey = _invStockCanon(it.num,it.name,it.species,it.price,it.goodsType);
+    if(!it.num || isIndividualArticle(it)) return articleKey;
+    return articleKey+'|'+_invStockCanon('',it.name,it.species,it.price,it.goodsType);
+  }
   function sameNamePrice(a,b){
     function norm(v){ return String(v||'').trim().toLowerCase(); }
     return norm(a.name)===norm(b.name) && Number(a.price)===Number(b.price);
@@ -6110,12 +6115,12 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
           return;
         }
         if(incoming){
-          if(e.type==='receive' && /^\d+$/.test(it.num)) qty = consumeLateReceipt(it,qty,sh.date,e.label);
+          if(e.type==='receive' && it.num) qty = consumeLateReceipt(it,qty,sh.date,e.label);
           if(!onlyLate && qty) add(it,qty);
           return;
         }
         var exact = stock.filter(function(r){ return r.qty>0 && key(r)===key(it); });
-        if(it.num && exact.length>1){
+        if(isIndividualArticle(it) && exact.length>1){
           var refined = exact.filter(function(r){ return sameNamePrice(r,it); });
           if(!refined.length){
             unresolved.push('Неоднозначный артикул №'+it.num); return;
@@ -6123,14 +6128,14 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
           exact = refined;
         }
         qty = takeFrom(exact,qty);
-        if(qty && it.goodsType==='derevo' && it.species && !/^\d+$/.test(it.num)){
+        if(qty && it.goodsType==='derevo' && it.species && !isIndividualArticle(it)){
           var candidates = stock.filter(function(r){
             return r.qty>0 && r.goodsType==='derevo' && !String(r.species||'').trim() &&
-              !/^\d+$/.test(r.num) && sameNamePrice(r,it);
+              (!r.num || (it.num && r.num.toLowerCase()===it.num.toLowerCase())) && sameNamePrice(r,it);
           });
           if(new Set(candidates.map(key)).size<=1) qty = takeFrom(candidates,qty);
         }
-        if(qty && e.type==='sale' && /^\d+$/.test(it.num)){
+        if(qty && e.type==='sale' && it.num){
           var k = key(it);
           if(!waiting.has(k)) waiting.set(k,[]);
           waiting.get(k).push({date:sh.date,through:nextDate(sh.date),num:it.num,name:it.name,qty:qty});
