@@ -6007,7 +6007,7 @@ async function _stockHistoryProtocolRows(protocol){
     return Object.assign({},it,{num:_invRealArtOf(it,''),qty:it.countedQty||0});
   })};
 }
-async function _stockHistoryFromEarlierProtocol(shop,date){
+async function _stockHistoryFromEarlierProtocol(shop,date,openingShifts){
   var snap = await db.collection('iz_inventory_protocols').where('shopName','==',shop).get({source:'server'});
   var protocol = snap.docs.map(function(doc){return doc.data();}).filter(function(p){
     return p.date && p.date<date && Array.isArray(p.parts);
@@ -6022,8 +6022,9 @@ async function _stockHistoryFromEarlierProtocol(shop,date){
   }).sort(function(a,b){
     return a.date.localeCompare(b.date) || String(a.openedAt||'').localeCompare(String(b.openedAt||''));
   });
+  var lookahead = (openingShifts||[]).map(function(doc){return doc.data();});
   var ids = new Set();
-  shifts.forEach(function(sh){
+  shifts.concat(lookahead).forEach(function(sh){
     (sh.journal||[]).forEach(function(e){
       if(e.type==='receive' && e.invId && !e.isRevaluation && !(e.items||[]).length) ids.add(e.invId);
     });
@@ -6039,11 +6040,27 @@ async function _stockHistoryFromEarlierProtocol(shop,date){
       }
     }
   }));
-  var result = _stockHistoryReplayDay(results[0],shifts,invoices);
+  var result = _stockHistoryReplayDay(results[0],shifts,invoices,lookahead);
   return Object.assign(result,{categories:results[0].categories,date:protocol.date});
 }
-function _stockHistoryReplayDay(baseline,shifts,invoices){
-  var stock = [], unresolved = [], countedInvoices = new Set();
+function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
+  var stock = [], unresolved = [], late = [], countedInvoices = new Set();
+  var waiting = new Map();
+  function nextDate(date){
+    var d = new Date(date+'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate()+1);
+    return d.toISOString().slice(0,10);
+  }
+  function consumeLateReceipt(it,qty,date,label){
+    var pending = waiting.get(key(it))||[];
+    pending.forEach(function(sale){
+      if(!qty || !sale.qty || date<sale.date || date>sale.through) return;
+      var take = Math.min(qty,sale.qty);
+      late.push('№'+it.num+' · '+sale.name+' · '+take+' шт. · продажа '+sale.date+' → '+(label||'приход')+' '+date);
+      sale.qty -= take; qty -= take;
+    });
+    return qty;
+  }
   function key(it){ return _invStockCanon(it.num,it.name,it.species,it.price,it.goodsType); }
   function sameNamePrice(a,b){
     function norm(v){ return String(v||'').trim().toLowerCase(); }
@@ -6058,12 +6075,15 @@ function _stockHistoryReplayDay(baseline,shifts,invoices){
   }
   function add(it,qty){ stock.push(Object.assign({},it,{qty:qty})); }
   baseline.rows.forEach(function(it){ add(it,it.qty); });
-  shifts.forEach(function(sh){
+  function replay(sh,onlyLate){
     var journal = sh.journal||[];
-    if(!sh.closedAt){ unresolved.push('Смена не завершена'); return; }
+    if(!onlyLate && !sh.closedAt){ unresolved.push('Смена не завершена'); return; }
     var entries = journal.slice().sort(function(a,b){ return String(a.ts||'').localeCompare(String(b.ts||'')); });
     entries.forEach(function(e){
-      if(!['sale','writeoff','receive','return','staff'].includes(e.type)) return;
+      if(onlyLate ? e.type!=='receive' : !['sale','writeoff','receive','return','staff'].includes(e.type)) return;
+      if(onlyLate && (e.isRevaluation || !Array.from(waiting.values()).some(function(sales){
+        return sales.some(function(sale){return sale.qty>0 && sale.through>=sh.date;});
+      }))) return;
       var incoming = e.type==='receive' || e.type==='return';
       var items = e.items||[];
       if(e.type==='receive' && e.invId && !e.isRevaluation){
@@ -6076,7 +6096,8 @@ function _stockHistoryReplayDay(baseline,shifts,invoices){
       }
       if(e.type==='staff' && !items.length && e.article) items = [e];
       if(!items.length || e.isRevaluation){
-        unresolved.push(sh.date+' · '+(e.label||e.type)+' · '+fmt(e.amount||0)); return;
+        if(!onlyLate) unresolved.push(sh.date+' · '+(e.label||e.type)+' · '+fmt(e.amount||0));
+        return;
       }
       items.forEach(function(raw){
         var it = Object.assign({}, raw, {num:_invRealArtOf({num:raw.num||raw.article||raw.artNum},''),
@@ -6085,9 +6106,14 @@ function _stockHistoryReplayDay(baseline,shifts,invoices){
         if(!baseline.categories.includes(it.goodsType)) return;
         var qty = Number(it.qty==null?1:it.qty);
         if(!Number.isFinite(qty) || qty<=0 || raw.isRevaluation){
-          unresolved.push(it.name||it.num||e.type); return;
+          if(!onlyLate) unresolved.push(it.name||it.num||e.type);
+          return;
         }
-        if(incoming){ add(it,qty); return; }
+        if(incoming){
+          if(e.type==='receive' && /^\d+$/.test(it.num)) qty = consumeLateReceipt(it,qty,sh.date,e.label);
+          if(!onlyLate && qty) add(it,qty);
+          return;
+        }
         var exact = stock.filter(function(r){ return r.qty>0 && key(r)===key(it); });
         if(it.num && exact.length>1){
           var refined = exact.filter(function(r){ return sameNamePrice(r,it); });
@@ -6104,17 +6130,31 @@ function _stockHistoryReplayDay(baseline,shifts,invoices){
           });
           if(new Set(candidates.map(key)).size<=1) qty = takeFrom(candidates,qty);
         }
-        if(qty) unresolved.push(sh.date+' · '+(it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.');
+        if(qty && e.type==='sale' && /^\d+$/.test(it.num)){
+          var k = key(it);
+          if(!waiting.has(k)) waiting.set(k,[]);
+          waiting.get(k).push({date:sh.date,through:nextDate(sh.date),num:it.num,name:it.name,qty:qty});
+        }else if(qty){
+          unresolved.push(sh.date+' · '+(it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.');
+        }
       });
     });
+    if(onlyLate) return;
     if((sh.goodsReceives||[]).length && !entries.some(function(e){return e.type==='receive';}) ||
        (sh.drGoodsReceives||[]).length && !entries.some(function(e){return e.type==='receive' && e.goodsType==='dr';}) ||
        (sh.goodsWriteoffs||[]).length && !entries.some(function(e){return e.type==='writeoff';}) ||
        (sh.drGoodsWriteoffs||[]).length && !entries.some(function(e){return e.type==='writeoff' && e.goodsType==='dr';})){
       unresolved.push('Есть движение в старом отчёте без поштучной записи');
     }
+  }
+  shifts.forEach(function(sh){ replay(sh,false); });
+  (lookahead||[]).forEach(function(sh){ replay(sh,true); });
+  waiting.forEach(function(sales){
+    sales.forEach(function(sale){
+      if(sale.qty) unresolved.push(sale.date+' · №'+sale.num+' · '+sale.name+' · '+sale.qty+' шт.');
+    });
   });
-  return {rows:stock,unresolved:unresolved};
+  return {rows:stock,unresolved:unresolved,late:late};
 }
 async function loadStockHistory(button){
   var shop = gv('stockHistoryShop'), date = gv('stockHistoryDate');
@@ -6138,7 +6178,7 @@ async function loadStockHistory(button){
         rows = JSON.parse(opening.data().rowsJson);
         source = 'Снимок при открытии первой смены';
       }else{
-        var result = await _stockHistoryFromEarlierProtocol(shop,date);
+        var result = await _stockHistoryFromEarlierProtocol(shop,date,shifts);
         if(!result){
           output.textContent = 'Поштучный остаток на утро не сохранён. В смене есть суммы: дерево '+fmt(first.data().goodsMorning||0)+
             ', ДР '+fmt(first.data().goodsDrMorning||0)+'.';
@@ -6147,15 +6187,19 @@ async function loadStockHistory(button){
         rows = result.rows;
         categories = result.categories;
         source = 'Расчёт от инвентаризации '+_iaDateRu(result.date);
-        if(result.unresolved.length){
-          _renderStockHistory(output,rows,shop+' · '+_iaDateRu(date)+' · '+source+' · предварительно',categories);
-          var warning = document.createElement('details');
-          warning.style.cssText = 'margin-bottom:10px;color:#f0c060';
-          warning.innerHTML = '<summary>Нужно сверить движения ('+result.unresolved.length+')</summary>'+
-            result.unresolved.map(function(label){return '<div>• '+_iaEsc(label)+'</div>';}).join('');
-          output.prepend(warning);
-          return;
+        if(result.unresolved.length) source += ' · предварительно';
+        _renderStockHistory(output,rows,shop+' · '+_iaDateRu(date)+' · '+source,categories);
+        function showDetails(title,lines,color){
+          if(!lines.length) return;
+          var details = document.createElement('details');
+          details.style.cssText = 'margin-bottom:10px;color:'+color;
+          details.innerHTML = '<summary>'+title+' ('+lines.length+')</summary>'+
+            lines.map(function(label){return '<div>• '+_iaEsc(label)+'</div>';}).join('');
+          output.prepend(details);
         }
+        showDetails('Приход записан после продажи',result.late,'#60c8f0');
+        showDetails('Нужно сверить движения',result.unresolved,'#f0c060');
+        return;
       }
     }
     _renderStockHistory(output,rows,shop+' · '+_iaDateRu(date)+' · '+source,categories);
