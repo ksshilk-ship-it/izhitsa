@@ -1027,8 +1027,8 @@ function getPrevShift(shopName){
 // возвращал эту же смену, и баннер показывал 'не сходится с вечером пред. смены' со значением,
 // совпадающим с её же собственным остатком.
 function _shiftOpenedKey(s){ return s.openedAt || ((s.date||'')+'T12:00:00.000Z'); }
-function getPrevShiftByOpenOrder(shopName, beforeOpenedAt, excludeId){
-  var all = getShifts();
+function getPrevShiftByOpenOrder(shopName, beforeOpenedAt, excludeId, shifts){
+  var all = shifts||getShifts();
   var candidates = all.filter(function(s){
     if(s.isRestoreShift && s.status==='open') return false; // исключаем только незакрытые «призрачные» сессии восстановления; закрытые архивные/импортированные смены с реальными данными участвуют в сравнении как обычно
     if(s.shopName!==shopName) return false;
@@ -3317,7 +3317,6 @@ function applyHistMonth(value){
   _histPeriodFrom = from.getFullYear()+'-'+pad(from.getMonth()+1)+'-'+pad(from.getDate());
   _histPeriodTo = to.getFullYear()+'-'+pad(to.getMonth()+1)+'-'+pad(to.getDate());
   renderShiftHistory();
-  try{ _ensureShiftsLoadedForRange(_histPeriodFrom).then(renderShiftHistory); }catch(e){}
 }
 // Недели ТЕКУЩЕГО месяца — Пн—Вс, первая и последняя неделя могут быть короче (обрезаны
 // границами месяца), как в календаре «Подробно».
@@ -3359,7 +3358,6 @@ function applyHistWeek(value){
   if(!parts[0]) return;
   _histPeriodFrom = parts[0]; _histPeriodTo = parts[1]||parts[0];
   renderShiftHistory();
-  try{ _ensureShiftsLoadedForRange(_histPeriodFrom).then(renderShiftHistory); }catch(e){}
 }
 function _histQuarterKey(d){
   return d.getFullYear()+'-'+(Math.floor(d.getMonth()/3)+1);
@@ -3387,13 +3385,12 @@ function applyHistQuarter(value){
   _histPeriodFrom = from.getFullYear()+'-'+String(from.getMonth()+1).padStart(2,'0')+'-'+String(from.getDate()).padStart(2,'0');
   _histPeriodTo = to.getFullYear()+'-'+String(to.getMonth()+1).padStart(2,'0')+'-'+String(to.getDate()).padStart(2,'0');
   renderShiftHistory();
-  try{ _ensureShiftsLoadedForRange(_histPeriodFrom).then(renderShiftHistory); }catch(e){}
 }
 function applyHistCustomRange(){
   var fromEl = document.getElementById('histDateFrom'), toEl = document.getElementById('histDateTo');
   _histPeriodFrom = fromEl ? fromEl.value : '';
   _histPeriodTo = toEl ? toEl.value : '';
-  try{ _ensureShiftsLoadedForRange(_histPeriodFrom).then(renderShiftHistory); }catch(e){ renderShiftHistory(); }
+  renderShiftHistory();
 }
 var _currentShiftView = null;
 var _svEditTarget = null;
@@ -3778,13 +3775,13 @@ function _shiftInventoryOpening(sh, field){
   var source = field==='goodsMorning'?'goodsMornSource':'goodsDrMornSource';
   return !!sh.date && sh[source]==='manual' && sh.editReason==='Утренний остаток по инвентаризации от '+sh.date;
 }
-function evaluateShiftIssues(sh){
+function evaluateShiftIssues(sh, shifts){
   var issues = [];
   var invWood = _shiftInventoryOpening(sh,'goodsMorning');
   var invDr = _shiftInventoryOpening(sh,'goodsDrMorning');
   var jnl = sh.journal||[];
   (function(){
-    var prevChk = getPrevShiftByOpenOrder(sh.shopName, sh.openedAt || (sh.date ? sh.date+'T23:59:59' : ''), sh.id||sh._id);
+    var prevChk = getPrevShiftByOpenOrder(sh.shopName, sh.openedAt || (sh.date ? sh.date+'T23:59:59' : ''), sh.id||sh._id, shifts);
     if(!prevChk) return;
     if(prevChk.cashEvening!=null && prevChk.cashEvening>=100 && Math.abs((sh.cashMorning||0)-prevChk.cashEvening)>=1){
       issues.push({code:'morn_cash_diff_t', label:'💵 Нал утро (Дерево) не сходится с вечером пред. смены ('+fmt(prevChk.cashEvening)+')'});
@@ -3843,7 +3840,7 @@ function evaluateShiftIssues(sh){
     }
   }
   (function(){
-    var allShiftsG = getShifts();
+    var allShiftsG = shifts||getShifts();
     var candidatesG = allShiftsG.filter(function(s){
       return s.shopName===sh.shopName && s.id!==sh.id && s.openedAt && sh.openedAt && s.openedAt < sh.openedAt;
     });
@@ -4001,6 +3998,12 @@ function renderDateCheckCalendar(){
     rows+
   '</div>';
 }
+var _histPageKey = '', _histPage = 0;
+function changeHistPage(delta){
+  _histPage = Math.max(0,_histPage+delta);
+  renderShiftHistory();
+  document.getElementById('shiftHistoryList').scrollIntoView({block:'start'});
+}
 function renderShiftHistory(){
   try{ renderDateCheckCalendar(); }catch(e){}
   var c=document.getElementById('shiftHistoryList'); if(!c)return;
@@ -4022,7 +4025,8 @@ function renderShiftHistory(){
     }).join('');
   }
   try{ _refreshHistoryFromServer(_histPeriodFrom, _histPeriodTo); }catch(e){}
-  var allShifts=getShifts();
+  var historyShifts=getShifts();
+  var allShifts=historyShifts;
   allShifts = allShifts.filter(function(s){
     if(_histShowOpen) return s.status==='open'; // diagnostic mode: show ONLY stuck open shifts
     if(s.isArchive) return !!s.activated || s.source==='import';
@@ -4039,7 +4043,11 @@ function renderShiftHistory(){
     c.innerHTML='<div class="empty"><div class="ei">📋</div>Нет смен за выбранный период<div style="font-size:11px;color:#555568;margin-top:6px">Период: '+periodLabel+' · Магазин: '+shopLabel+'</div></div>';
     return;
   }
-  c.innerHTML=allShifts.slice(0,60).map(function(sh){
+  var pageKey = [_histPeriodFrom,_histPeriodTo,_histShopFilter,_sellerSearch,_histShowOpen].join('|');
+  if(_histPageKey!==pageKey){ _histPageKey = pageKey; _histPage = 0; }
+  _histPage = Math.min(_histPage,Math.floor((allShifts.length-1)/24));
+  var start = _histPage*24;
+  c.innerHTML=allShifts.slice(start,start+24).map(function(sh){
     var cashRev, cardRev, disc;
     if(sh.journal && sh.journal.length){
       var jSales = sh.journal.filter(function(e){ return e.type==='sale'; });
@@ -4053,7 +4061,7 @@ function renderShiftHistory(){
       cashRev=(sh.cashRevenue||0)+(sh.drCashRevenue||0); cardRev=(sh.cardRevenue||0)+(sh.drCardRevenue||0); disc=(sh.totalDiscount||sh.discount||0)+(sh.drDiscount||0);
     }
     var total=cashRev+cardRev+disc;
-    var issuesResult = evaluateShiftIssues(sh);
+    var issuesResult = evaluateShiftIssues(sh,historyShifts);
     var hasIssues = issuesResult.hasIssues;
     return '<div class="card" style="cursor:pointer;border-color:'+(sh.status==='open'?'#f0c060':hasIssues?'#f06060':issuesResult.inventoryOpening?'#60c8f0':sh.isArchive?'#604020':'#2e2e3e')+'" onclick="openShiftView(\''+(sh.id||sh._id)+'\')">'+
       '<div style="display:flex;justify-content:space-between;align-items:flex-start">'+
@@ -4073,7 +4081,11 @@ function renderShiftHistory(){
         '</div>'+
       '</div>'+
     '</div>';
-  }).join('');
+  }).join('')+(allShifts.length>24?
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:10px 0">'+
+    '<button type="button" class="btn sec sm" onclick="changeHistPage(-1)" '+(_histPage===0?'disabled':'')+'>← Назад</button>'+
+    '<span>'+(start+1)+'–'+Math.min(start+24,allShifts.length)+' из '+allShifts.length+'</span>'+
+    '<button type="button" class="btn sec sm" onclick="changeHistPage(1)" '+(start+24>=allShifts.length?'disabled':'')+'>Дальше →</button></div>':'');
 }
 // Список «Архив» строится из локальных копий смен. Смены старше окна живой синхронизации
 // (35 дней) слушатель не обновляет — их копии на этом устройстве устаревают, как только смену
@@ -4119,18 +4131,53 @@ function _applyServerShiftCopies(docs, addMissing){
   if(extraChanged){ window._extraArchiveShifts = extra; try{ _persistExtraArchiveShifts(); }catch(e){} }
   return localChanged + extraChanged;
 }
-function _refreshHistoryFromServer(from, to){
-  if(!from || typeof db==='undefined' || !db || !navigator.onLine) return;
-  var key = from+'|'+(to||''), now = Date.now();
-  if(_histServerRefreshBusy || (_histServerRefreshAt[key] && now-_histServerRefreshAt[key] < 90000)) return;
-  _histServerRefreshAt[key] = now; _histServerRefreshBusy = true;
-  try{ pullShiftTombstonesFromCloud(function(){ try{ renderShiftHistory(); }catch(e){} }); }catch(e){} // подтянуть удалённые смены и убрать их из списка
-  var q = db.collection('iz_shifts').where('date','>=',from);
-  if(to) q = q.where('date','<=',to);
-  q.get({source:'server'}).then(function(snap){
-    var docs = []; snap.forEach(function(d){ var x = d.data(); x.id = d.id; docs.push(x); });
-    if(_applyServerShiftCopies(docs, true)){ try{ renderShiftHistory(); }catch(e){} } // повторный вызов упрётся в паузу 90 с — цикла нет
-  }).catch(function(){}).then(function(){ _histServerRefreshBusy = false; });
+async function _refreshHistoryFromServer(from, to){
+  if(!from || !document.getElementById('pg-history').classList.contains('active') ||
+    typeof db==='undefined' || !db || !navigator.onLine || _histShowOpen) return;
+  var shop = _histShopFilter;
+  var key = from+'|'+(to||'')+'|'+shop, now = Date.now();
+  if(_histServerRefreshBusy || (_histServerRefreshAt[key] && now-_histServerRefreshAt[key]<90000)) return;
+  _histServerRefreshAt[key] = now;
+  _histServerRefreshBusy = true;
+  var status = document.getElementById('histRangeStatus');
+  if(status) status.textContent = 'Загружаю архив за выбранный период…';
+  var changed = false;
+  function stillSelected(){
+    return from===_histPeriodFrom && to===_histPeriodTo && shop===_histShopFilter &&
+      document.getElementById('pg-history').classList.contains('active');
+  }
+  async function load(scoped){
+    var query = db.collection('iz_shifts').where('date','>=',from);
+    if(to) query = query.where('date','<=',to);
+    if(scoped) query = query.where('shopName','==',shop);
+    query = query.orderBy('date','desc').limit(32);
+    var last;
+    while(stillSelected()){
+      var snap = await (last ? query.startAfter(last) : query).get({source:'server'});
+      if(!stillSelected()) break;
+      var docs = snap.docs.map(function(d){ return Object.assign({},d.data(),{id:d.id}); });
+      if(shop && !scoped) docs = docs.filter(function(sh){ return sh.shopName===shop; });
+      changed = !!_applyServerShiftCopies(docs,true) || changed;
+      if(snap.docs.length<32) break;
+      last = snap.docs[snap.docs.length-1];
+    }
+  }
+  try{
+    pullShiftTombstonesFromCloud();
+    try{ await load(!!shop); }
+    catch(err){
+      if(!shop || err.code!=='failed-precondition' || !/index/i.test(err.message)) throw err;
+      await load(false);
+    }
+    if(status) status.textContent = '';
+  }catch(err){
+    if(status) status.textContent = /429|resource.exhausted/i.test((err.code||'')+' '+err.message) ?
+      'Лимит Firestore исчерпан. Показаны сохранённые смены.' : 'Сервер не отдал весь архив. Показаны сохранённые смены.';
+  }finally{
+    _histServerRefreshBusy = false;
+    if(!stillSelected()) delete _histServerRefreshAt[key];
+    if(changed || !stillSelected()) renderShiftHistory();
+  }
 }
 var _histShopFilter = '';
 var _histPeriodFrom = '';
