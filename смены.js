@@ -3762,8 +3762,19 @@ function _calcShiftExpectedEvening(sh){
   var cashStaff = (sh.cashStaffMorning||0) + staffCashEffect;
   return {goodsWood:goodsWood, goodsDr:goodsDr, cash:cash, cashDr:cashDr, cashStaff:cashStaff, staffCashEffect:staffCashEffect};
 }
+function _shiftInventoryOpening(sh, field){
+  if(sh[field]==null) return false;
+  if(sh.inventoryOpening){
+    return sh.inventoryOpening.date===sh.date && sh.inventoryOpening[field]===sh[field];
+  }
+  // Протоколы до появления отдельного поля записывали точную причину в смену.
+  var source = field==='goodsMorning'?'goodsMornSource':'goodsDrMornSource';
+  return !!sh.date && sh[source]==='manual' && sh.editReason==='Утренний остаток по инвентаризации от '+sh.date;
+}
 function evaluateShiftIssues(sh){
   var issues = [];
+  var invWood = _shiftInventoryOpening(sh,'goodsMorning');
+  var invDr = _shiftInventoryOpening(sh,'goodsDrMorning');
   var jnl = sh.journal||[];
   (function(){
     var prevChk = getPrevShiftByOpenOrder(sh.shopName, sh.openedAt || (sh.date ? sh.date+'T23:59:59' : ''), sh.id||sh._id);
@@ -3777,10 +3788,10 @@ function evaluateShiftIssues(sh){
     if(prevChk.cashStaffEvening!=null && prevChk.cashStaffEvening>=100 && Math.abs((sh.cashStaffMorning||0)-prevChk.cashStaffEvening)>=1){
       issues.push({code:'morn_cash_diff_s', label:'💵 Нал утро (Покупки сотрудников) не сходится с вечером пред. смены ('+fmt(prevChk.cashStaffEvening)+')'});
     }
-    if(prevChk.goodsEvening!=null && prevChk.goodsEvening>=100 && sh.goodsMorning!=null && Math.abs((sh.goodsMorning||0)-prevChk.goodsEvening)>=1){
+    if(!invWood && prevChk.goodsEvening!=null && prevChk.goodsEvening>=100 && sh.goodsMorning!=null && Math.abs((sh.goodsMorning||0)-prevChk.goodsEvening)>=1){
       issues.push({code:'morn_goods_diff_t', label:'🌳 Остаток товара (Дерево) на утро не сходится с вечером пред. смены ('+fmt(prevChk.goodsEvening)+')'});
     }
-    if(prevChk.drGoodsEvening!=null && prevChk.drGoodsEvening>=100 && sh.goodsDrMorning!=null && Math.abs((sh.goodsDrMorning||0)-prevChk.drGoodsEvening)>=1){
+    if(!invDr && prevChk.drGoodsEvening!=null && prevChk.drGoodsEvening>=100 && sh.goodsDrMorning!=null && Math.abs((sh.goodsDrMorning||0)-prevChk.drGoodsEvening)>=1){
       issues.push({code:'morn_goods_diff_g', label:'🛍 Остаток товара (ДР Товар) на утро не сходится с вечером пред. смены ('+fmt(prevChk.drGoodsEvening)+')'});
     }
   })();
@@ -3831,7 +3842,7 @@ function evaluateShiftIssues(sh){
     });
     var prevG = candidatesG.sort(function(a,b){ return new Date(b.openedAt)-new Date(a.openedAt); })[0] || null;
     if(!prevG) return;
-    if(prevG.goodsEvening!=null && prevG.goodsEvening>=100 && sh.goodsMorning!=null){
+    if(!invWood && prevG.goodsEvening!=null && prevG.goodsEvening>=100 && sh.goodsMorning!=null){
       var diffW = Math.round((sh.goodsMorning||0) - prevG.goodsEvening);
       if(Math.abs(diffW)>=1){
         var srcNoteW = sh.goodsMornSource==='manual' ? ' [введено вручную продавцом]' : (sh.goodsMornSource==='auto' ? ' [взято системой автоматически]' : '');
@@ -3840,7 +3851,7 @@ function evaluateShiftIssues(sh){
     }
     var prevDrEve = prevG.drGoodsEvening!=null ? prevG.drGoodsEvening : prevG.goodsDrEvening;
     var curDrMorn = sh.goodsDrMorning!=null ? sh.goodsDrMorning : sh.drGoodsMorning;
-    if(prevDrEve!=null && prevDrEve>=100 && curDrMorn!=null){
+    if(!invDr && prevDrEve!=null && prevDrEve>=100 && curDrMorn!=null){
       var diffDr = Math.round((curDrMorn||0) - prevDrEve);
       if(Math.abs(diffDr)>=1){
         var srcNoteDr = sh.goodsDrMornSource==='manual' ? ' [введено вручную продавцом]' : (sh.goodsDrMornSource==='auto' ? ' [взято системой автоматически]' : '');
@@ -3848,7 +3859,7 @@ function evaluateShiftIssues(sh){
       }
     }
   })();
-  return {hasIssues: issues.length>0, issues: issues};
+  return {hasIssues: issues.length>0, issues: issues, inventoryOpening:invWood||invDr};
 }
 function syncShiftsFromFirestore(){
   var btn=document.getElementById('histSyncBtn');
@@ -4037,7 +4048,7 @@ function renderShiftHistory(){
     var total=cashRev+cardRev+disc;
     var issuesResult = evaluateShiftIssues(sh);
     var hasIssues = issuesResult.hasIssues;
-    return '<div class="card" style="cursor:pointer;border-color:'+(sh.status==='open'?'#f0c060':hasIssues?'#f06060':sh.isArchive?'#604020':'#2e2e3e')+'" onclick="openShiftView(\''+(sh.id||sh._id)+'\')">'+
+    return '<div class="card" style="cursor:pointer;border-color:'+(sh.status==='open'?'#f0c060':hasIssues?'#f06060':issuesResult.inventoryOpening?'#60c8f0':sh.isArchive?'#604020':'#2e2e3e')+'" onclick="openShiftView(\''+(sh.id||sh._id)+'\')">'+
       '<div style="display:flex;justify-content:space-between;align-items:flex-start">'+
         '<div>'+
           '<div style="display:flex;align-items:center;gap:6px">'+
@@ -4046,7 +4057,8 @@ function renderShiftHistory(){
             (sh.isArchive?'<div style="font-size:9px;background:#604020;color:#f0a060;border-radius:4px;padding:2px 5px;font-weight:700">АРХИВ</div>':'')+
           '</div>'+
           '<div style="font-size:11px;color:#8888aa;margin-top:2px">👤 '+(sh.sellerName||'—')+' · 📅 '+sh.date+'</div>'+
-          (hasIssues?'<div style="font-size:10px;color:#f06060;margin-top:3px;font-weight:700">⚠️ Есть несовпадения ('+issuesResult.issues.length+')</div>':'<div style="font-size:10px;color:#60f090;margin-top:3px">✅ Всё сходится</div>')+
+          (hasIssues?'<div style="font-size:10px;color:#f06060;margin-top:3px;font-weight:700">⚠️ Есть несовпадения ('+issuesResult.issues.length+')</div>':issuesResult.inventoryOpening?'':'<div style="font-size:10px;color:#60f090;margin-top:3px">✅ Всё сходится</div>')+
+          (issuesResult.inventoryOpening?'<div style="font-size:10px;color:#60c8f0;margin-top:3px;font-weight:700">📋 ИНВЕНТАРИЗАЦИЯ</div>':'')+
         '</div>'+
         '<div style="text-align:right">'+
           '<div style="font-family:Unbounded,sans-serif;font-size:14px;font-weight:700;color:#c8f060">'+fmt(total)+'</div>'+
@@ -4507,7 +4519,8 @@ function _renderShiftView(){
   // смены был хотя бы 100₽, чтобы не дёргаться на нулевые/остаточные суммы. Из-за рассинхрона
   // карточка смены могла показывать «⚠️ Есть несовпадения», хотя в списке та же смена — «✅ Всё
   // сходится», без единой видимой причины. Теперь оба места читают один и тот же результат.
-  var _evalIssuesAll = evaluateShiftIssues(sh).issues;
+  var shiftCheck = evaluateShiftIssues(sh);
+  var _evalIssuesAll = shiftCheck.issues;
   var morningGoodsMismatch = _evalIssuesAll.some(function(i){ return i.code==='morn_goods_diff_t'; });
   var morningDrGoodsMismatch = _evalIssuesAll.some(function(i){ return i.code==='morn_goods_diff_g'; });
   function diffChip(val, okLabel){
@@ -4555,7 +4568,7 @@ function _renderShiftView(){
     tblRow('Кол-во', woodSaleQty+' шт.', drSaleQty+' шт.')+
     '<div style="font-size:10px;color:#f0a060;font-weight:700;text-transform:uppercase;letter-spacing:.5px;margin:8px 0 2px">📦 ТОВАР</div>'+
     tblRow('Остаток утро', enteredVal(sh.goodsMorning, morningGoodsMismatch), enteredVal(sh.goodsDrMorning!=null?sh.goodsDrMorning:sh.drGoodsMorning, morningDrGoodsMismatch))+
-    tblRow('  · как введено', _mornSourceLabel(sh.goodsMornSource), _mornSourceLabel(sh.goodsDrMornSource), {color:'#8888aa'})+
+    tblRow('  · как введено', _shiftInventoryOpening(sh,'goodsMorning')?'📋 инвентаризация':_mornSourceLabel(sh.goodsMornSource), _shiftInventoryOpening(sh,'goodsDrMorning')?'📋 инвентаризация':_mornSourceLabel(sh.goodsDrMornSource), {color:'#8888aa'})+
     tblRow('Остаток вечер', f(sh.goodsEvening||0), f(sh.drGoodsEvening||0))+
     tblRow('Приход', f(woodRcvTotal), f(drRcvTotal))+
     tblRow('Списание', f(woodWoTotal), f(drWoTotal))+
@@ -4583,7 +4596,7 @@ function _renderShiftView(){
     tblRow('Факт (взято)', enteredVal(zpStandalone.zpFact, false), '—')+
     tblRow('Проезд факт', enteredVal(zpStandalone.travelFact, false), '—')+
     tblRow('Разница ЗП+проезд', diffChip(zpDiff), '', {border:true});
-  var _allShiftIssues = evaluateShiftIssues(sh).issues.concat(_silentReasons.map(function(label){ return {label:label}; }));
+  var _allShiftIssues = _evalIssuesAll.concat(_silentReasons.map(function(label){ return {label:label}; }));
   var _shiftStillOpen = sh.status==='open' || !sh.closedAt;
   var _hasRealMismatch = _allShiftIssues.some(function(i){ return !(i.code && i.code.indexOf('_missing')>=0); });
   var _isWaitingOnly = _shiftStillOpen && !_hasRealMismatch;
@@ -4593,14 +4606,15 @@ function _renderShiftView(){
         _allShiftIssues.map(function(i){ return '<div style="font-size:11px;color:'+(_isWaitingOnly?'#8888aa':'#f0a0a0')+';padding:3px 0">• '+i.label+'</div>'; }).join('')+
       '</div>'
     : '';
-  var _bannerColor = _isWaitingOnly ? '#f0c060' : (anyDiff?'#f06060':'#60f090');
-  var _bannerBg = _isWaitingOnly ? '#2e2a1a' : (anyDiff?'#2e1a1a':'#1a2e1a');
-  var _bannerLabel = _isWaitingOnly ? '⏳ СМЕНА ЕЩЁ ОТКРЫТА' : (anyDiff?'⚠️ ЕСТЬ НЕСОВПАДЕНИЯ':'✅ ВСЁ СХОДИТСЯ');
+  var _bannerColor = _isWaitingOnly ? '#f0c060' : (anyDiff?'#f06060':shiftCheck.inventoryOpening?'#60c8f0':'#60f090');
+  var _bannerBg = _isWaitingOnly ? '#2e2a1a' : (anyDiff?'#2e1a1a':shiftCheck.inventoryOpening?'#1a1f2e':'#1a2e1a');
+  var _bannerLabel = _isWaitingOnly ? '⏳ СМЕНА ЕЩЁ ОТКРЫТА' : (anyDiff?'⚠️ ЕСТЬ НЕСОВПАДЕНИЯ':shiftCheck.inventoryOpening?'📋 ИНВЕНТАРИЗАЦИЯ':'✅ ВСЁ СХОДИТСЯ');
   var summaryHtml = '<div style="background:'+_bannerBg+';border:2px solid '+_bannerColor+';border-radius:14px;padding:14px;margin-bottom:12px">'+
     '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">'+
       '<div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:'+_bannerColor+'">'+_bannerLabel+'</div>'+
       '<div style="font-size:10.5px;color:#8888aa">👤 '+(sh.sellerName||'—')+'</div>'+
     '</div>'+
+    (shiftCheck.inventoryOpening?'<div style="font-size:11px;color:#60c8f0;margin-bottom:8px">'+(anyDiff?'📋 ИНВЕНТАРИЗАЦИЯ · ':'')+'Утренний остаток установлен по протоколу</div>':'')+
     issuesListHtml+
     summaryRows+
     (sh.autoClosedNoCount?'<div style="font-size:10px;color:#f0c060;margin-top:10px;padding-top:8px;border-top:1px solid #2e2e3e">🤖 Продавец не закрыл смену вручную — система автоматически закрыла её при входе на следующий день. Суммы вечера расчётные (по журналу), кассир их физически не подтверждал.</div>':'')+
@@ -7198,7 +7212,7 @@ function renderMyShifts(){
           '<div style="font-family:Unbounded,sans-serif;font-size:13px;font-weight:700">'+_mshEsc(sh.shopName)+'</div>'+
           '<div style="font-size:11px;color:#8888aa;margin-top:2px">📅 '+_mshEsc(sh.date)+'</div>'+
           (bad?'<div style="font-size:10px;color:#f06060;margin-top:3px;font-weight:700">⚠️ Есть несовпадения ('+iss.issues.length+')</div>'
-              :'<div style="font-size:10px;color:#60f090;margin-top:3px">✅ Всё сходится</div>')+
+              :'<div style="font-size:10px;color:#60f090;margin-top:3px">'+(iss.inventoryOpening?'📋 ИНВЕНТАРИЗАЦИЯ':'✅ Всё сходится')+'</div>')+
         '</div>'+
         '<div style="text-align:right">'+
           '<div style="font-family:Unbounded,sans-serif;font-size:14px;font-weight:700;color:#c8f060">'+fmt(t.total)+'</div>'+
@@ -7251,7 +7265,7 @@ function openMyShiftView(id){
     ? '<div style="background:#2e1a1a;border:2px solid #f06060;border-radius:12px;padding:10px 12px;margin-bottom:12px"><div style="font-size:12px;font-weight:700;color:#f06060;margin-bottom:6px">⚠️ Есть несовпадения — проверьте свои записи</div>'+
         iss.issues.map(function(i){ return '<div style="font-size:12px;color:#f0c0c0;margin-bottom:5px">• '+_mshEsc(i.label)+'</div>'; }).join('')+
         '<div style="font-size:10.5px;color:#8888aa;margin-top:6px">Нашли ошибку в своих записях — сообщите администратору, он исправит.</div></div>'
-    : '<div style="background:#1a2e1e;border:2px solid #60f090;border-radius:12px;padding:10px 12px;margin-bottom:12px;font-size:12px;font-weight:700;color:#60f090">✅ Всё сходится</div>';
+    : '<div style="background:#1a2e1e;border:2px solid #60f090;border-radius:12px;padding:10px 12px;margin-bottom:12px;font-size:12px;font-weight:700;color:#60f090">'+(iss.inventoryOpening?'📋 ИНВЕНТАРИЗАЦИЯ':'✅ Всё сходится')+'</div>';
   function row(label, a, b, c, warn){
     return '<div style="display:grid;grid-template-columns:1.3fr 1fr 1fr 1fr;gap:4px;padding:5px 0;border-bottom:1px solid #22222e;font-size:11.5px;align-items:center">'+
       '<div style="color:#8888aa">'+label+'</div><div>'+a+'</div><div'+(warn?' style="color:#f06060;font-weight:700"':'')+'>'+b+'</div><div style="color:#8888aa">'+c+'</div></div>';

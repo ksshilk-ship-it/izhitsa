@@ -1370,6 +1370,9 @@ async function invAdmApplyOpening(button){
       shopName:cur.shopName,date:cur.date,shiftId:shift.id,parts:parts})));
     var patch = Object.assign({}, plan.after, {editedAt:createdAt, editedBy:createdBy,
       editReason:'Утренний остаток по инвентаризации от '+cur.date});
+    patch.inventoryOpening = {date:cur.date};
+    if(plan.totals.derevo) patch.inventoryOpening.goodsMorning = patch.goodsMorning;
+    if(plan.totals.dr) patch.inventoryOpening.goodsDrMorning = patch.goodsDrMorning;
     writes.push({update:{name:rawShift.name,fields:_invOpeningFields(patch)},updateMask:{fieldPaths:Object.keys(patch)},
       currentDocument:{updateTime:rawShift.updateTime}});
     status.textContent = 'Записываю остаток и протокол…';
