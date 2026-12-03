@@ -6013,11 +6013,14 @@ async function _stockHistoryFromEarlierProtocol(shop,date,openingShifts){
     return p.date && p.date<date && Array.isArray(p.parts);
   }).sort(function(a,b){return b.date.localeCompare(a.date);})[0];
   if(!protocol) return null;
+  return _stockHistoryReplayPeriod(shop,protocol,date,openingShifts);
+}
+async function _stockHistoryReplayPeriod(shop,protocol,date,openingShifts){
   var results = await Promise.all([
     _stockHistoryProtocolRows(protocol),
     db.collection('iz_shifts').where('date','>=',protocol.date).where('date','<',date).get({source:'server'})
   ]);
-  var shifts = results[1].docs.map(function(doc){return doc.data();}).filter(function(sh){
+  var shifts = results[1].docs.map(function(doc){return Object.assign(doc.data(),{id:doc.id});}).filter(function(sh){
     return sh.shopName===shop && !sh._deleted && !sh.isRestoreShift;
   }).sort(function(a,b){
     return a.date.localeCompare(b.date) || String(a.openedAt||'').localeCompare(String(b.openedAt||''));
@@ -6041,7 +6044,7 @@ async function _stockHistoryFromEarlierProtocol(shop,date,openingShifts){
     }
   }));
   var result = _stockHistoryReplayDay(results[0],shifts,invoices,lookahead);
-  return Object.assign(result,{categories:results[0].categories,date:protocol.date});
+  return Object.assign(result,{categories:results[0].categories,date:protocol.date,shifts:shifts});
 }
 function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
   var stock = [], unresolved = [], late = [], countedInvoices = new Set();
@@ -6116,7 +6119,7 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
         }
         if(incoming){
           if(e.type==='receive' && it.num) qty = consumeLateReceipt(it,qty,sh.date,e.label);
-          if(!onlyLate && qty) add(it,qty);
+          if(!onlyLate && qty) add(Object.assign(it,{historyReceivedDate:sh.date}),qty);
           return;
         }
         var exact = stock.filter(function(r){ return r.qty>0 && key(r)===key(it); });
@@ -7544,4 +7547,140 @@ function _scHookEntryChange(before, after, shiftId, shop, entry){
   var oldIt = entry ? (before?[before]:[]) : (before?before.items:[]);
   var newIt = entry ? (after?[after]:[]) : (after?after.items:[]);
   _scAutoAdjust(shop, kind, oldIt, newIt, note, e.goodsType);
+}
+
+function initMissingArticleShops(){
+  var select = document.getElementById('missingArticleShop');
+  if(select.options.length) return;
+  getShopNames().forEach(function(shop){ select.add(new Option(shop,shop)); });
+}
+
+function _missingArticleNumber(item){
+  return String(item.num||item.article||item.artNum||'').trim();
+}
+
+function _missingArticleMatches(period, counted){
+  var norm = function(value){ return String(value||'').trim().toLowerCase().replace(/\s+/g,' '); };
+  var profile = function(item){ return [item.goodsType,norm(item.name),Number(item.price)].join('|'); };
+  var countedNumbers = new Set(counted.rows.filter(function(item){ return item.qty>0; }).map(_missingArticleNumber));
+  var numbered = new Map(), movements = new Map(), used = new Set();
+  period.rows.forEach(function(item){
+    var num = _missingArticleNumber(item);
+    if(!/^\d+$/.test(num) || item.qty<=0) return;
+    if(!numbered.has(num)) numbered.set(num,[]);
+    numbered.get(num).push(item);
+  });
+  period.shifts.forEach(function(sh){
+    if(!sh.closedAt || sh.status==='open') return;
+    (sh.journal||[]).forEach(function(entry,entryIndex){
+      if(entry.isRevaluation || (entry.type!=='sale' && entry.type!=='writeoff')) return;
+      (entry.items||[]).forEach(function(item,itemIndex){
+        var num = _missingArticleNumber(item);
+        if(num){ used.add(num); return; }
+        if(item.isRevaluation || Number(item.qty==null?1:item.qty)!==1 || !Number(item.price) || !norm(item.name)) return;
+        var goodsType = item.goodsType||entry.goodsType||'derevo';
+        var key = profile(Object.assign({},item,{goodsType:goodsType}));
+        if(!movements.has(key)) movements.set(key,[]);
+        movements.get(key).push({shiftId:sh.id,date:sh.date,entryIndex:entryIndex,itemIndex:itemIndex,
+          entryId:entry.id,kind:entry.type,time:entry.ts,item:item});
+      });
+    });
+  });
+  var matches = [];
+  numbered.forEach(function(items,num){
+    var stock = items[0];
+    if(items.length!==1 || stock.qty!==1 || used.has(num) || countedNumbers.has(num) ||
+       !counted.categories.includes(stock.goodsType) || !period.categories.includes(stock.goodsType)) return;
+    (movements.get(profile(stock))||[]).forEach(function(move){
+      if(stock.species && move.item.species && norm(stock.species)!==norm(move.item.species)) return;
+      if(stock.historyReceivedDate && stock.historyReceivedDate>move.date) return;
+      matches.push({num:num,stock:stock,move:move});
+    });
+  });
+  return matches;
+}
+
+var _missingArticleReview = null;
+
+async function loadMissingArticles(button){
+  if(!session || session.role!=='shopadmin') return;
+  var shop = gv('missingArticleShop'), date = gv('missingArticleDate');
+  var status = document.getElementById('missingArticleStatus');
+  var results = document.getElementById('missingArticleResults');
+  if(!shop || !date){ status.textContent = 'Выберите магазин и дату второй инвентаризации.'; return; }
+  _missingArticleReview = null;
+  results.textContent = '';
+  button.disabled = true;
+  status.textContent = 'Сверяю протоколы и движения…';
+  try{
+    var snap = await db.collection('iz_inventory_protocols').where('shopName','==',shop).get({source:'server'});
+    var protocols = snap.docs.map(function(doc){ return Object.assign(doc.data(),{id:doc.id}); })
+      .filter(function(p){return p.date && Array.isArray(p.parts);});
+    var current = protocols.filter(function(p){return p.date===date;});
+    var earlier = protocols.filter(function(p){return p.date<date;}).sort(function(a,b){return b.date.localeCompare(a.date);});
+    if(current.length!==1 || !earlier.length || (earlier[1] && earlier[0].date===earlier[1].date)){
+      status.textContent = 'Нужны два однозначно определяемых сохранённых протокола инвентаризации.';
+      return;
+    }
+    var data = await Promise.all([_stockHistoryReplayPeriod(shop,earlier[0],date),_stockHistoryProtocolRows(current[0])]);
+    var matches = _missingArticleMatches(data[0],data[1]);
+    _missingArticleReview = {shop:shop,protocolId:current[0].id,matches:matches};
+    status.textContent = _iaDateRu(earlier[0].date)+' — утро '+_iaDateRu(date)+' · Вариантов: '+matches.length+
+      (data[0].unresolved.length?' · В расчёте есть движения для сверки: '+data[0].unresolved.length:'');
+    results.innerHTML = matches.map(function(row,index){
+      var m = row.move;
+      var kind = m.kind==='sale'?'Продажа':'Списание';
+      return '<div class="card"><strong>'+_iaEsc('№'+row.num+' · '+row.stock.name+' · '+(row.stock.species||'порода не указана')+' · '+fmt(row.stock.price))+'</strong>'+
+        '<div>'+_iaEsc(kind+' · '+_iaDateRu(m.date)+' · '+(m.time||'')+' · '+m.item.name+' · '+(m.item.species||'порода не указана'))+'</div>'+
+        '<button type="button" class="btn" onclick="approveMissingArticle('+index+',this)">Подтвердить артикул</button><div role="status"></div></div>';
+    }).join('');
+  }catch(err){ status.textContent = 'Не удалось сверить данные. '+err.message; }
+  finally{ button.disabled = false; }
+}
+
+async function approveMissingArticle(index,button){
+  var review = _missingArticleReview;
+  var row = review && review.matches[index];
+  if(!row || !session || session.role!=='shopadmin') return;
+  var move = row.move;
+  if(!confirm('Указать №'+row.num+' для позиции «'+move.item.name+'» в операции от '+_iaDateRu(move.date)+'?')) return;
+  var status = button.nextElementSibling;
+  button.disabled = true;
+  try{
+    var secret = '?key='+encodeURIComponent(_fsRestKey());
+    var doc = await _fsRestFetch(_FS_REST+'/iz_shifts/'+encodeURIComponent(move.shiftId)+secret);
+    var sh = _fsVal({mapValue:{fields:doc.fields}});
+    var entry = (sh.journal||[])[move.entryIndex];
+    var item = entry && (entry.items||[])[move.itemIndex];
+    if(sh.shopName!==review.shop || sh.date!==move.date || sh._deleted || !sh.closedAt || sh.status==='open' ||
+       !entry || entry.id!==move.entryId || entry.type!==move.kind || entry.ts!==move.time ||
+       !item || !_invOpeningEqual(item,move.item) || _missingArticleNumber(item)){
+      throw new Error('Смена или позиция изменилась. Повторите поиск.');
+    }
+    var fields = doc.fields.journal.arrayValue.values[move.entryIndex].mapValue.fields.items.arrayValue.values[move.itemIndex].mapValue.fields;
+    fields.num = fields.article = {stringValue:row.num};
+    if(fields.artNum) fields.artNum = {stringValue:row.num};
+    var at = new Date().toISOString();
+    var changed = {journal:doc.fields.journal,editedAt:{stringValue:at}};
+    var original = JSON.stringify(move.item);
+    var marker = doc.name.split('/iz_shifts/')[0]+'/iz_settings/missingArticle_'+review.protocolId+'_'+row.num;
+    await _fsRestFetch(_FS_REST+':commit'+secret,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({writes:[
+        {update:{name:doc.name,fields:changed},updateMask:{fieldPaths:Object.keys(changed)},currentDocument:{updateTime:doc.updateTime}},
+        {update:{name:marker,fields:{shift:{stringValue:move.shiftId},at:{stringValue:at},
+          previousItemJson:{stringValue:original},by:{stringValue:session.name||session.sellerName||'Администратор'}}},currentDocument:{exists:false}}
+      ]})});
+    status.textContent = 'Артикул сохранён.';
+    var fresh = _fsVal({mapValue:{fields:Object.assign({},doc.fields,changed)}});
+    fresh.id = move.shiftId;
+    try{ _applyServerShiftCopies([fresh],true); }catch(err){ console.warn(err); }
+    try{ logAction('MISSING_ARTICLE_APPROVED',{article:row.num,shiftId:move.shiftId,protocolId:review.protocolId}); }catch(err){ console.warn(err); }
+    if(_missingArticleReview===review){
+      review.matches.forEach(function(other,i){
+        if(other.num!==row.num && !(other.move.shiftId===move.shiftId && other.move.entryIndex===move.entryIndex && other.move.itemIndex===move.itemIndex)) return;
+        var control = document.querySelectorAll('#missingArticleResults button')[i];
+        control.disabled = true;
+      });
+    }
+  }catch(err){ status.textContent = 'Не удалось сохранить. '+err.message; button.disabled = false; }
 }
