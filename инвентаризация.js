@@ -430,7 +430,7 @@ function invFfPick(key){
   };
   _invCounts[key] = rec;
   try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(rec)
+    _invCountRef(_invSession.id, key).set(rec)
       .catch(function(){ showToast('⚠️ Сохранено на устройстве, но не отправилось в облако'); });
   }catch(e){}
   var input = document.getElementById('invSearch'); if(input){ input.value=''; input.focus(); }
@@ -486,7 +486,7 @@ function invFfAdjustQty(key, delta){
   it.countedAt = new Date().toISOString();
   it.countedBy = session.sellerName||session.name||'—';
   try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(it)
+    _invCountRef(_invSession.id, key).set(it)
       .catch(function(){ showToast('⚠️ Не отправилось в облако'); });
   }catch(e){}
   _invRenderCountHeader();
@@ -535,7 +535,7 @@ function invFfSaveEdit(key){
   it.price = parseFloat((document.getElementById('invFfEcPrice_'+key)||{}).value)||0;
   it.countedAt = new Date().toISOString();
   try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(it)
+    _invCountRef(_invSession.id, key).set(it)
       .catch(function(){ showToast('⚠️ Не отправилось в облако'); });
   }catch(e){}
   showToast('✅ Сохранено');
@@ -544,7 +544,7 @@ function invFfSaveEdit(key){
 function invFfRemoveCount(key){
   if(!confirm('Убрать эту позицию из пересчёта?')) return;
   delete _invCounts[key];
-  try{ db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).delete(); }catch(e){}
+  try{ _invCountRef(_invSession.id, key).delete(); }catch(e){}
   _invRenderCountHeader();
   _invRenderFreeformTally();
 }
@@ -591,7 +591,7 @@ function invSoldPick(key){
   it.soldQty = (it.soldQty||0)+1;
   it.countedAt = new Date().toISOString();
   try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(it)
+    _invCountRef(_invSession.id, key).set(it)
       .catch(function(){ showToast('⚠️ Не отправилось в облако'); });
   }catch(e){}
   var input = document.getElementById('invSoldSearch'); if(input){ input.value=''; input.focus(); }
@@ -604,7 +604,7 @@ function invSoldAdjust(key, delta){
   it.soldQty = Math.max(0, Math.min(it.countedQty||0, (it.soldQty||0)+delta));
   it.countedAt = new Date().toISOString();
   try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(it)
+    _invCountRef(_invSession.id, key).set(it)
       .catch(function(){ showToast('⚠️ Не отправилось в облако'); });
   }catch(e){}
   _invRenderSoldList(); _invRenderFreeformTally(); renderInvCountList();
@@ -694,7 +694,7 @@ function invSaveCharacteristics(key, isNew){
     // Ещё не применённая новая позиция — правим то, что занесли, ничего в систему пока не уходит
     if(_invCounts[key]){
       _invCounts[key].name = name; _invCounts[key].species = species; _invCounts[key].price = price;
-      try{ db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(_invCounts[key], {merge:true}); }catch(e){}
+      try{ _invCountRef(_invSession.id, key).set(_invCounts[key], {merge:true}); }catch(e){}
     }
     var editEl0 = document.getElementById('invEditChar_'+key); if(editEl0) editEl0.style.display='none';
     _invRenderCountBody();
@@ -738,7 +738,7 @@ function _invApplyCharEditReal(key, num, name, species, price){
       }
       if(_invCounts[key]){
         _invCounts[key].name = name; _invCounts[key].species = species; _invCounts[key].price = price;
-        try{ db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(_invCounts[key], {merge:true}); }catch(e){}
+        try{ _invCountRef(_invSession.id, key).set(_invCounts[key], {merge:true}); }catch(e){}
       }
       var editEl = document.getElementById('invEditChar_'+key); if(editEl) editEl.style.display='none';
       _invRenderCountBody();
@@ -768,7 +768,7 @@ function invSaveCount(key, isNew){
   if(prevSold) rec.soldQty = Math.min(prevSold, qty);
   _invCounts[key] = rec;
   try{
-    db.collection('iz_inventory_counts').doc(_invSession.id+'_'+key).set(rec)
+    _invCountRef(_invSession.id, key).set(rec)
       .catch(function(){ showToast('⚠️ Сохранено на устройстве, но не отправилось в облако — проверьте связь'); });
   }catch(e){}
   _invRenderCountHeader();
@@ -778,6 +778,12 @@ function invSaveCount(key, isNew){
 // отдельные поля рядом с поиском по артикулу, а не как запасной вариант "не нашли — добавим" —
 // тип товара берётся из самого пересчёта, выбирать его тут не нужно и нечем перепутать.
 var _invManualSavePending = false;
+// Артикул или название могут содержать «/». Кодируем только такие ключи, в отдельном
+// пространстве имён, чтобы сохранить адреса старых записей и избежать совпадений.
+function _invCountRef(sessionId, key){
+  var docId = key.includes('/') ? 'slash:'+sessionId+':'+encodeURIComponent(key) : sessionId+'_'+key;
+  return db.collection('iz_inventory_counts').doc(docId);
+}
 function invSaveNewItem(){
   if(_invManualSavePending || _invFinalizePending || !_invSession) return;
   var current = _invSession;
@@ -813,7 +819,7 @@ function invSaveNewItem(){
   if(existing && existing.soldQty) rec.soldQty = existing.soldQty;
   _invManualSavePending = true;
   return Promise.resolve().then(function(){
-    return db.collection('iz_inventory_counts').doc(current.id+'_'+key).set(rec);
+    return _invCountRef(current.id, key).set(rec);
   }).then(function(){
     if(_invSession!==current) return;
     _invCounts[key] = rec;
@@ -969,7 +975,7 @@ function _invApplyRowReal(row){
       var countKey = row.key;
       if(_invCounts[countKey]){
         _invCounts[countKey].applied = true;
-        try{ db.collection('iz_inventory_counts').doc(_invSession.id+'_'+countKey).set(_invCounts[countKey], {merge:true}); }catch(e){}
+        try{ _invCountRef(_invSession.id, countKey).set(_invCounts[countKey], {merge:true}); }catch(e){}
       }
       _invRenderReport();
       showToast('✅ '+(row.diff<0?'Списание':'Приход')+' добавлен в смену «'+(shift.sellerName||shift.userName||'—')+'»');
@@ -1332,7 +1338,7 @@ function invAdmEditRow(id, field, val){
   rec[field] = v;
   if((rec.soldQty||0) > (rec.countedQty||0)) rec.soldQty = rec.countedQty;
   rec.editedByAdmin = (session&&(session.name||session.sellerName))||'admin';
-  try{ db.collection('iz_inventory_counts').doc(sid+'_'+key).set(rec).catch(function(){ showToast('⚠️ Не отправилось в облако'); }); }catch(e){}
+  try{ _invCountRef(sid, key).set(rec).catch(function(){ showToast('⚠️ Не отправилось в облако'); }); }catch(e){}
   _invAdmRender();
 }
 function invAdmDelRow(id){
@@ -1340,7 +1346,7 @@ function invAdmDelRow(id){
   var rec = (_invAdmCur.counts[sid]||{})[key]; if(!rec) return;
   if(!confirm('Убрать позицию «'+(rec.name||key)+'» из инвентаризации?')) return;
   delete _invAdmCur.counts[sid][key];
-  try{ db.collection('iz_inventory_counts').doc(sid+'_'+key).delete(); }catch(e){}
+  try{ _invCountRef(sid, key).delete(); }catch(e){}
   _invAdmRender();
 }
 function invAdmAddItem(){
@@ -1358,7 +1364,7 @@ function invAdmAddItem(){
   cur.counts[sess.id] = cur.counts[sess.id]||{};
   var ex = cur.counts[sess.id][key]; if(ex){ rec.countedQty = (ex.countedQty||0)+qty; rec.soldQty = ex.soldQty||0; }
   cur.counts[sess.id][key] = rec;
-  try{ db.collection('iz_inventory_counts').doc(sess.id+'_'+key).set(rec); }catch(e){}
+  try{ _invCountRef(sess.id, key).set(rec); }catch(e){}
   _invAdmRender();
 }
 function invAdmSaveDate(){
@@ -1950,7 +1956,7 @@ function invImpSave(){
     for(var i=0;i<keys.length;i+=400){
       (function(chunk){
         var b = db.batch();
-        chunk.forEach(function(k){ b.set(db.collection('iz_inventory_counts').doc(sid+'_'+k), merged[k]); });
+        chunk.forEach(function(k){ b.set(_invCountRef(sid, k), merged[k]); });
         ops.push(b.commit());
       })(keys.slice(i,i+400));
     }
@@ -1988,7 +1994,7 @@ function invImpSave(){
     showToast('⏳ Добавляю в начатую инвентаризацию...');
     db.collection('iz_inventory_counts').where('sessionId','==',targetId).get({source:'server'}).then(function(snap){
       var existingKeys = {}, maxSeq = -1;
-      snap.forEach(function(d){ var data = d.data(); existingKeys[String(d.id).replace(targetId+'_','')] = true; if(typeof data.seq==='number' && data.seq>maxSeq) maxSeq = data.seq; });
+      snap.forEach(function(d){ var data = d.data(); existingKeys[data.itemKey || String(d.id).replace(targetId+'_','')] = true; if(typeof data.seq==='number' && data.seq>maxSeq) maxSeq = data.seq; });
       var merged = buildMerged(targetId, maxSeq+1);
       var batchSuffix = '_b'+Date.now();
       var renamed = {};
