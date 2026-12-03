@@ -4401,6 +4401,64 @@ function _shiftOpenCloseWho(sh){
   else { closer = sh.sellerName || '—'; }
   return {opener: opener, closer: closer};
 }
+function _shiftReviewEntries(sh){
+  return (sh.journal||[]).filter(function(e){ return e.id && e.type!=='open'; });
+}
+function _shiftReviewEntryLabel(entry){
+  var time = entry.ts ? new Date(entry.ts).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}) : '';
+  return [time,entry.label||entry.type,fmt(entry.amount!=null?entry.amount:entry.totalPaid||0)].filter(Boolean).join(' · ');
+}
+function _shiftReviewForm(sh){
+  if(!session || session.role!=='shopadmin' || !sh.sellerName || !sh.closedAt || sh._deleted) return '';
+  var options = _shiftReviewEntries(sh).map(function(e){
+    return '<option value="'+_mshEsc(e.id)+'">'+_mshEsc(_shiftReviewEntryLabel(e))+'</option>';
+  }).join('');
+  return '<details class="card" style="border-color:#60c8f0"><summary style="cursor:pointer;color:#60c8f0;font-weight:700">Замечание продавцу</summary>'+
+    '<p style="margin:8px 0">Получатель: '+_mshEsc(sh.sellerName)+'</p>'+
+    '<label class="fl" for="shiftReviewEntry">Запись отчёта</label><select class="fi" id="shiftReviewEntry"><option value="">По смене в целом</option>'+options+'</select>'+
+    '<label class="fl" for="shiftReviewText">Что проверить по журналу</label><textarea class="fi" id="shiftReviewText" rows="3" maxlength="2000"></textarea>'+
+    '<button type="button" class="btn" onclick="sendShiftReview(this)">Отправить продавцу</button>'+
+    '<p role="status" id="shiftReviewStatus" style="margin-top:6px"></p></details>';
+}
+async function sendShiftReview(button){
+  var sh = _currentShiftView;
+  if(button.disabled || !session || session.role!=='shopadmin' || !sh || !sh.sellerName || !sh.closedAt || sh._deleted) return;
+  var text = document.getElementById('shiftReviewText'), status = document.getElementById('shiftReviewStatus');
+  var message = text.value.trim();
+  if(!message || message.length>2000){ status.textContent = 'Введите комментарий до 2000 символов'; return; }
+  var shiftId = sh.id||sh._id;
+  if(!shiftId){ status.textContent = 'Смена ещё не сохранена'; return; }
+  var entryId = document.getElementById('shiftReviewEntry').value;
+  var entry = _shiftReviewEntries(sh).find(function(e){ return e.id===entryId; });
+  var note = {shiftId:shiftId,shopName:sh.shopName,date:sh.date,sellerName:sh.sellerName,
+    sellerKey:_normSellerName(sh.sellerName),message:message,createdAt:new Date().toISOString(),
+    author:session.name||session.sellerName||'Администратор'};
+  if(entry){
+    note.entryId = entry.id;
+    note.entryLabel = _shiftReviewEntryLabel(entry);
+    note.entryItems = (entry.items||[]).slice(0,12).map(function(it){
+      return [it.num||it.article,it.name,it.species,fmt(it.price||0)+' × '+(it.qty||1)].filter(Boolean).join(' · ');
+    });
+    note.entryDetails = entry.reason || entry.sub || '';
+  }
+  // Повтор после ошибки использует тот же документ, пока текст и выбранная запись не менялись.
+  var draftKey = shiftId+'\n'+entryId+'\n'+message;
+  if(button.dataset.reviewDraft!==draftKey){
+    button.dataset.reviewDraft = draftKey; button.dataset.reviewId = uid();
+  }
+  button.disabled = true;
+  status.textContent = 'Отправляю…';
+  try{
+    await db.collection('iz_shift_reviews').doc(button.dataset.reviewId).set(note);
+    if(text.value.trim()===message) text.value = '';
+    delete button.dataset.reviewDraft; delete button.dataset.reviewId;
+    status.textContent = 'Замечание отправлено продавцу';
+    showToast('✅ Замечание отправлено');
+  }catch(err){
+    status.textContent = 'Не удалось отправить: '+err.message;
+  }finally{ button.disabled = false; }
+}
+
 function _renderShiftView(){
   var sh = _currentShiftView; if(!sh) return;
   document.getElementById('editShiftTitle').textContent = sh.shopName + ' · ' + sh.date;
@@ -5289,6 +5347,7 @@ function _renderShiftView(){
   var recoverSalesHtml='<button onpointerdown="event.preventDefault();svRecoverSalesFromBackup(\''+sid2+'\')" style="width:100%;padding:9px;background:#1a1a2e;border:1px solid #f0c060;border-radius:9px;font-weight:700;font-size:12px;color:#f0c060;cursor:pointer;margin-bottom:8px">🛟 Сверить с подстраховкой (продажи/расходы/приходы/списания)</button>';
   var deleteShiftHtml = '<button onclick="svDeleteShift()" style="width:100%;padding:16px;background:#2e1a1a;border:2px solid #f06060;border-radius:12px;font-weight:700;font-size:14px;color:#f06060;cursor:pointer;margin-top:14px">🗑 Удалить смену целиком</button>';
   document.getElementById('editShiftBody').innerHTML =
+    _shiftReviewForm(sh) +
     summaryHtml +
     headerHtml +
     acc('sales', '💰', 'Продажи', '#c8f060', sales.length||null, salesBody) +
@@ -7199,6 +7258,55 @@ function _mshSalesTotals(sh){
   });
   return {cash:cash, card:card, cnt:cnt, total:cash+card};
 }
+var _sellerShiftReviews = [];
+var _sellerShiftReviewKey = '';
+function _shiftReviewCard(note){
+  return '<div class="card" style="border-color:#60c8f0"><b>Замечание администратора</b>'+
+    '<div style="font-size:11px;color:#8888aa;margin:4px 0">'+_mshEsc(note.author)+' · '+_mshEsc(note.shopName)+' · '+_mshEsc(note.date)+'</div>'+
+    '<div style="white-space:pre-wrap;overflow-wrap:anywhere">'+_mshEsc(note.message)+'</div>'+
+    (note.entryLabel?'<div style="margin-top:8px;color:#60c8f0">Запись в отчёте: '+_mshEsc(note.entryLabel)+'</div>'+
+      (note.entryItems||[]).map(function(row){ return '<div style="font-size:11px">'+_mshEsc(row)+'</div>'; }).join('')+
+      (note.entryDetails && !(note.entryItems||[]).length?'<div style="font-size:11px">'+_mshEsc(note.entryDetails)+'</div>':''):'')+
+    '</div>';
+}
+async function loadMyShiftReviews(){
+  var host = document.getElementById('myShiftReviews');
+  var key = _normSellerName(session&&session.sellerName);
+  if(!host) return;
+  if(key!==_sellerShiftReviewKey){
+    _sellerShiftReviews = []; _sellerShiftReviewKey = key; host.innerHTML = '';
+  }
+  if(!key || !db) return;
+  host.textContent = 'Загружаю замечания…';
+  try{
+    var snap = await db.collection('iz_shift_reviews').where('sellerKey','==',key).get({source:'server'});
+    if(_normSellerName(session&&session.sellerName)!==key) return;
+    _sellerShiftReviews = snap.docs.map(function(d){return d.data();}).sort(function(a,b){
+      return String(b.createdAt||'').localeCompare(String(a.createdAt||''));
+    });
+    host.innerHTML = _sellerShiftReviews.map(function(note,i){
+      return _shiftReviewCard(note)+'<button type="button" class="btn sec" style="margin-bottom:10px" onclick="openReviewedShift('+i+',this)">Открыть отчёт смены</button>';
+    }).join('');
+  }catch(err){
+    if(_normSellerName(session&&session.sellerName)===key) host.textContent = 'Не удалось загрузить замечания. Нажмите «Обновить».';
+  }
+}
+async function openReviewedShift(index,button){
+  var note = _sellerShiftReviews[index], key = _normSellerName(session&&session.sellerName);
+  if(!note || !key || note.sellerKey!==key) return;
+  button.disabled = true;
+  try{
+    var doc = await db.collection('iz_shifts').doc(note.shiftId).get({source:'server'});
+    if(_normSellerName(session&&session.sellerName)!==key) return;
+    var sh = doc.data();
+    if(!sh || _normSellerName(sh.sellerName)!==key || sh._deleted || !sh.closedAt){
+      showToast('Отчёт смены недоступен'); return;
+    }
+    sh.id = doc.id;
+    _renderMyShiftReport(sh);
+  }catch(err){ showToast('Не удалось открыть отчёт смены: '+err.message); }
+  finally{ button.disabled = false; }
+}
 function renderMyShifts(){
   var c = document.getElementById('myShiftsList'); if(!c) return;
   var list = _myShifts();
@@ -7231,6 +7339,7 @@ function renderMyShifts(){
 }
 var _myShiftsRefreshAt = 0;
 function refreshMyShifts(force){
+  loadMyShiftReviews();
   if(typeof db==='undefined' || !db || !navigator.onLine) return;
   var now = Date.now();
   if(!force && now-_myShiftsRefreshAt < 90000) return;
@@ -7255,6 +7364,9 @@ function refreshMyShifts(force){
 function openMyShiftView(id){
   var sh = getShifts().find(function(s){ return (s.id||s._id)===id; });
   if(!sh || !_isMyShift(sh)){ showToast('Смена не найдена'); return; }
+  _renderMyShiftReport(sh);
+}
+function _renderMyShiftReport(sh){
   var body = document.getElementById('myShiftBody'); if(!body) return;
   var fmtT = function(iso){ if(!iso) return '—'; var d=new Date(iso); return d.toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit'})+' '+d.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}); };
   var tm = function(iso){ return iso ? new Date(iso).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}) : ''; };
@@ -7267,7 +7379,10 @@ function openMyShiftView(id){
   var iss = evaluateShiftIssues(sh);
   var exp = _calcShiftExpectedEvening(sh);
   var t = _mshSalesTotals(sh);
-  var html = '';
+  var notes = _sellerShiftReviews.filter(function(note){
+    return note.shiftId===(sh.id||sh._id) && note.sellerKey===_normSellerName(session&&session.sellerName);
+  });
+  var html = notes.map(_shiftReviewCard).join('');
   html += iss.hasIssues
     ? '<div style="background:#2e1a1a;border:2px solid #f06060;border-radius:12px;padding:10px 12px;margin-bottom:12px"><div style="font-size:12px;font-weight:700;color:#f06060;margin-bottom:6px">⚠️ Есть несовпадения — проверьте свои записи</div>'+
         iss.issues.map(function(i){ return '<div style="font-size:12px;color:#f0c0c0;margin-bottom:5px">• '+_mshEsc(i.label)+'</div>'; }).join('')+
@@ -7298,7 +7413,8 @@ function openMyShiftView(id){
     var itemsHtml = (e.items||[]).slice(0,12).map(function(it){
       return '<div style="font-size:10.5px;color:'+(it.hasDiff?'#f0c060':'#8888aa')+'">'+(it.hasDiff?'⚠️ ':'· ')+(it.num||it.article?'№'+_mshEsc(it.num||it.article)+' ':'')+_mshEsc(it.name||'')+(it.species?' · '+_mshEsc(it.species):'')+' — '+f(it.amt!=null?it.amt:(it.price||0)*(it.qty||1))+(it.hasDiff&&it.diffNote?' <i>'+_mshEsc(it.diffNote)+'</i>':'')+'</div>';
     }).join('');
-    html += '<div style="background:#13131a;border:1px solid '+(e.editedAt?'#604020':'#2a2a3a')+';border-radius:10px;padding:8px 10px;margin-bottom:6px">'+
+    var highlighted = notes.some(function(note){ return note.entryId===e.id; });
+    html += '<div style="background:#13131a;border:1px solid '+(highlighted?'#60c8f0':e.editedAt?'#604020':'#2a2a3a')+';border-radius:10px;padding:8px 10px;margin-bottom:6px">'+
       '<div style="display:flex;justify-content:space-between;gap:8px"><div style="min-width:0"><div style="font-size:12px;font-weight:700">'+(icons[e.type]||'📄')+' '+_mshEsc(e.label||e.type)+' <span style="color:#555568;font-weight:400;font-size:10px">'+tm(e.ts)+'</span></div>'+
       (e.sub&&!itemsHtml?'<div style="font-size:10.5px;color:#8888aa">'+_mshEsc(e.sub)+'</div>':'')+
       (e.reason?'<div style="font-size:10.5px;color:#a060f0">'+_mshEsc(e.reason)+'</div>':'')+
