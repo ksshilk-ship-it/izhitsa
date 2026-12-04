@@ -6049,7 +6049,7 @@ async function _stockHistoryReplayPeriod(shop,protocol,date,openingShifts,closin
 }
 function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
   var stock = [], unresolved = [], late = [], countedInvoices = new Set();
-  var waiting = new Map();
+  var waiting = new Map(), pendingOrder = 0;
   function unitPrice(price){ return price>0 ? ' × '+fmt(price) : ''; }
   function nextDate(date){
     var d = new Date(date+'T00:00:00Z');
@@ -6057,13 +6057,28 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
     return d.toISOString().slice(0,10);
   }
   function consumeLateReceipt(it,qty,date,label){
-    var pending = waiting.get(key(it))||[];
-    pending.forEach(function(sale){
-      if(!qty || !sale.qty || date<sale.date || date>sale.through) return;
-      var take = Math.min(qty,sale.qty);
-      late.push('№'+it.num+' · '+sale.name+' · '+take+' шт.'+unitPrice(sale.price)+' · продажа '+sale.date+' → '+(label||'приход')+' '+date);
-      sale.qty -= take; qty -= take;
-    });
+    function eligible(sale){ return sale.qty>0 && date>=sale.date && date<=sale.through; }
+    var exact = (waiting.get(key(it))||[]).filter(eligible);
+    function settle(sales){
+      sales.forEach(function(sale){
+        if(!qty || !sale.qty) return;
+        var take = Math.min(qty,sale.qty);
+        late.push((sale.num?'№'+sale.num+' · ':'')+sale.name+' · '+take+' шт.'+unitPrice(sale.price)+
+          ' · продажа '+sale.date+' → '+(label||'приход')+' '+date);
+        sale.qty -= take; qty -= take;
+      });
+    }
+    settle(exact);
+    if(qty && !isIndividualArticle(it)){
+      var candidates = [];
+      waiting.forEach(function(sales){
+        sales.forEach(function(sale){ if(eligible(sale) && canUseLessDetailedStock(it,sale)) candidates.push(sale); });
+      });
+      if(new Set(candidates.map(function(sale){return norm(sale.species);})).size<=1){
+        candidates.sort(function(a,b){return a.date.localeCompare(b.date) || a.order-b.order;});
+        settle(candidates);
+      }
+    }
     return qty;
   }
   function isIndividualArticle(it){ return /^\d+$/.test(it.num); }
@@ -6072,9 +6087,15 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
     if(!it.num || isIndividualArticle(it)) return articleKey;
     return articleKey+'|'+_invStockCanon('',it.name,it.species,it.price,it.goodsType);
   }
+  function norm(v){ return String(v||'').trim().toLowerCase().replace(/\s+/g,' '); }
   function sameNamePrice(a,b){
-    function norm(v){ return String(v||'').trim().toLowerCase(); }
     return norm(a.name)===norm(b.name) && Number(a.price)===Number(b.price);
+  }
+  function canUseLessDetailedStock(row,move){
+    return !isIndividualArticle(move) && !isIndividualArticle(row) &&
+      row.goodsType===move.goodsType && !!norm(move.name) && move.price>0 && sameNamePrice(row,move) &&
+      (!row.num || norm(row.num)===norm(move.num)) &&
+      (row.goodsType==='dr' || !norm(row.species) || norm(row.species)===norm(move.species));
   }
   function takeFrom(rows,qty){
     rows.forEach(function(row){
@@ -6120,7 +6141,7 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
           return;
         }
         if(incoming){
-          if(e.type==='receive' && it.num) qty = consumeLateReceipt(it,qty,sh.date,e.label);
+          if(e.type==='receive') qty = consumeLateReceipt(it,qty,sh.date,e.label);
           if(!onlyLate && qty) add(Object.assign(it,{historyReceivedDate:sh.date}),qty);
           return;
         }
@@ -6133,17 +6154,15 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
           exact = refined;
         }
         qty = takeFrom(exact,qty);
-        if(qty && it.goodsType==='derevo' && it.species && !isIndividualArticle(it)){
-          var candidates = stock.filter(function(r){
-            return r.qty>0 && r.goodsType==='derevo' && !String(r.species||'').trim() &&
-              (!r.num || (it.num && r.num.toLowerCase()===it.num.toLowerCase())) && sameNamePrice(r,it);
-          });
-          if(new Set(candidates.map(key)).size<=1) qty = takeFrom(candidates,qty);
+        if(qty && !isIndividualArticle(it)){
+          var candidates = stock.filter(function(row){return row.qty>0 && canUseLessDetailedStock(row,it);});
+          candidates.sort(function(a,b){return Number(!!norm(b.species))-Number(!!norm(a.species));});
+          qty = takeFrom(candidates,qty);
         }
-        if(qty && e.type==='sale' && it.num){
+        if(qty && e.type==='sale' && (it.num || (it.name && it.price>0))){
           var k = key(it);
           if(!waiting.has(k)) waiting.set(k,[]);
-          waiting.get(k).push({date:sh.date,through:nextDate(sh.date),num:it.num,name:it.name,price:it.price,qty:qty});
+          waiting.get(k).push(Object.assign({},it,{date:sh.date,through:nextDate(sh.date),qty:qty,order:pendingOrder++}));
         }else if(qty){
           unresolved.push(sh.date+' · '+(it.num?'№'+it.num+' · ':'')+(it.name||e.type)+' · '+qty+' шт.'+unitPrice(it.price));
         }
@@ -6161,7 +6180,7 @@ function _stockHistoryReplayDay(baseline,shifts,invoices,lookahead){
   (lookahead||[]).forEach(function(sh){ replay(sh,true); });
   waiting.forEach(function(sales){
     sales.forEach(function(sale){
-      if(sale.qty) unresolved.push(sale.date+' · №'+sale.num+' · '+sale.name+' · '+sale.qty+' шт.'+unitPrice(sale.price));
+      if(sale.qty) unresolved.push(sale.date+' · '+(sale.num?'№'+sale.num+' · ':'')+sale.name+' · '+sale.qty+' шт.'+unitPrice(sale.price));
     });
   });
   return {rows:stock,unresolved:unresolved,late:late};
